@@ -1,347 +1,531 @@
-# trading.py - ND-SCALPING V6 - SIMULACAO CONTA REAL
-# O Papel agora calcula EXATAMENTE como o Real.
-# O que mudou (SO o calculo, resto do V6 intacto):
-#  1) QTY POR ORDEM = margem * alavancagem / preco de entrada
-#     ANTES: dividia ainda por TOTAL_ORDENS -> Qty 15x mais pequena, lucro 15x mais pequeno.
-#     Ex: Margem 30, Alav 15, BTC 59201 -> Qty = 450 / 59201 = 0.007600 (antes era 0.0005)
-#  2) TAXA REAL = 0.055% taker na entrada + 0.055% taker na saida = 0.11% ida-e-volta
-#     ANTES: 0.01% maker -> descontava 5x menos taxa, Papel parecia lucrar e Real perdia.
-#     Taxa = 0.00055 * (entrada + saida) * qty
-#  3) TRAVA ARMA NO LIQUIDO: net >= 0.002
-#     ANTES: armava no bruto 0.002 -> 0.002 bruto nem pagava a taxa.
-#     Agora: bruto tem de ser >= taxa + 0.002. Automatico, depende da Qty.
-#     Recuo ZERO: 1 tick contra depois de armada -> fecha.
-#  4) TUDO O QUE O ECRA MOSTRA E LIQUIDO: grid, posicao aberta, historico, saldo.
-#     Historico guarda tambem bruto e taxa, para conferires.
-#  5) ALVO TAMBEM FECHA NO LIQUIDO: se o alvo for atingido, so fecha se net >= 0.
-#     Se net < 0, espera pela trava. Nunca fecha negativo por alvo/trava.
-#  Paragem Manual continua a fechar tudo ao preco atual e PODE fechar negativo
-#  porque e fecho forcado teu, nao e trava nem alvo.
+# ND-SCALPING V6 - trading.py
+# Motor do grid. Regra central: nenhum preco fixo no codigo.
+# A entrada e o preco atual quando se carrega INICIAR.
+# Passo, ordens por lado, qty, lucro meta e leverage vem de Ajustes.
 
-import os, time, threading, math, json, urllib.request
-from datetime import datetime, timezone
+import math
+import threading
+import time
 
-# ---------- CONFIG (lida do ambiente / Ajustes) ----------
-PAPER_TRADING = os.getenv("PAPER_TRADING", "True") == "True"
-PAPER_INITIAL_BALANCE = float(os.getenv("PAPER_INITIAL_BALANCE", "1000"))
-SYMBOL = os.getenv("SYMBOL", "BTC/USDT")
-MARGIN_USDT = float(os.getenv("MARGIN_USDT", "5"))
-LEVERAGE = float(os.getenv("LEVERAGE", "3"))
-GRID_STEP = float(os.getenv("GRID_STEP", "20"))
-GRID_TOTAL = int(os.getenv("GRID_TOTAL", "14"))
-PROFIT_TARGET_USDT = float(os.getenv("PROFIT_TARGET_USDT", "5"))
+import config
+import exchange_management as exch
 
-# --- SIMULACAO REAL - fixo no codigo, nunca em Ajustes ---
-FEE_TAKER = 0.00055        # 0.055% taker Bybit/Binance perp - entrada E saida
-TRAVA_LUCRO_LIQUIDO = 0.002  # trava arma quando LUCRO LIQUIDO >= 0.002 USDT
-TRAVA_RECUO = 0.0          # recuo ZERO
+
+def clean_int(value, fallback):
+    try:
+        number = float(value)
+    except Exception:
+        return fallback
+    if not math.isfinite(number):
+        return fallback
+    return int(number)
+
+
+def clean_float(value, fallback):
+    try:
+        number = float(value)
+    except Exception:
+        return fallback
+    if not math.isfinite(number):
+        return fallback
+    return number
+
+
+def normalize_orders_per_side(value):
+    # A quantidade por lado e sempre um inteiro.
+    # Se vier 0.6, 0 ou outro valor invalido, forca para 3.
+    try:
+        number = float(value)
+    except Exception:
+        return 3
+    if not math.isfinite(number) or number < 1:
+        return 3
+    return int(number)
+
+
+def normalize_settings(raw):
+    raw = raw or {}
+    settings = dict(config.DEFAULT_SETTINGS)
+    settings["step"] = max(clean_float(raw.get("step"), settings["step"]), 0.1)
+    settings["orders_per_side"] = normalize_orders_per_side(raw.get("orders_per_side"))
+    settings["qty"] = max(clean_float(raw.get("qty"), settings["qty"]), 0.0)
+    settings["target_profit"] = max(clean_float(raw.get("target_profit"), settings["target_profit"]), 0.0)
+    settings["leverage"] = max(clean_int(raw.get("leverage"), settings["leverage"]), 1)
+    mode = str(raw.get("mode", settings["mode"])).upper()
+    # O modo guardado e exatamente o modo recebido em Ajustes.
+    # Nunca e reescrito aqui nem noutro sitio sem passar por Guardar.
+    settings["mode"] = "REAL" if mode == "REAL" else "PAPEL"
+    symbol = str(raw.get("symbol", settings["symbol"])).strip() or settings["symbol"]
+    settings["symbol"] = symbol
+    settings["initial_paper_balance"] = max(
+        clean_float(raw.get("initial_paper_balance"), settings["initial_paper_balance"]), 0.0
+    )
+    return settings
+
 
 state = {
     "running": False,
-    "ref": None,
-    "price": 0.0,
-    "slots": [],
-    "history": [],
-    "balance": PAPER_INITIAL_BALANCE,
-    "initial_balance": PAPER_INITIAL_BALANCE,
-    "cofre_ciclo": 0.0,
-    "cofre_global": 0.0,
-    "vantagem": 0.0,
-    "lock": threading.Lock(),
-    "price_error": None,
+    "closing_only": False,
+    "entry_price": None,
+    "price": None,
+    "previous_price": None,
     "last_price_at": None,
+    "message": "Pronto. Carrega INICIAR para construir o grid ao preco atual.",
+    "settings": normalize_settings({}),
+    "fees": {"maker": config.MAKER_FEE, "taker": config.TAKER_FEE},
+    "paper_balance": config.DEFAULT_SETTINGS["initial_paper_balance"],
+    "realized_profit": 0.0,
+    "live_profit": 0.0,
+    "history": [],
+    "orders": [],
+    "price_history": [],
 }
 
-def _now():
-    return datetime.now(timezone.utc).isoformat()
+state_lock = threading.Lock()
+order_counter = [0]
 
-def _gross(side, entry, price, qty):
-    if side == "buy":
-        return (price - entry) * qty
-    return (entry - price) * qty
 
-def _fee(entry, price, qty):
-    # TAXA REAL ida-e-volta: taker na abertura + taker no fecho
-    # Notional abertura = entry*qty, fecho = price*qty
-    return FEE_TAKER * (entry + price) * qty
+def next_order_id():
+    order_counter[0] += 1
+    return order_counter[0]
 
-def _net(side, entry, price, qty):
-    return _gross(side, entry, price, qty) - _fee(entry, price, qty)
 
-def _trava_arm_price(slot):
-    # Preco onde a trava arma: o preco em que net == 0.002
-    # Resolve: gross - fee = 0.002  ->  para LONG: (p-entry)*qty - 0.00055*(entry+p)*qty = 0.002
-    # p = (0.002/qty + entry*(1+0.00055)) / (1-0.00055)  [LONG]
-    # p = (entry*(1-0.00055) - 0.002/qty) / (1+0.00055)  [SHORT]
-    e = slot["entry"]; q = slot["qty"]
-    if q <= 0:
-        return None
-    if slot["side"] == "buy":
-        return (TRAVA_LUCRO_LIQUIDO / q + e * (1 + FEE_TAKER)) / (1 - FEE_TAKER)
+def effective_mode():
+    # Modo efetivo: a escolha guardada em Ajustes, exceto quando e REAL
+    # sem chaves no Render. Nesse caso opera em PAPEL por seguranca,
+    # mas a escolha guardada (settings["mode"]) nao e apagada nem alterada.
+    saved = state["settings"]["mode"]
+    if saved == "REAL" and not exch.has_bybit_keys():
+        return "PAPEL"
+    return saved
+
+
+def mode_warning():
+    if state["settings"]["mode"] == "REAL" and not exch.has_bybit_keys():
+        return "Modo guardado: REAL. Sem BYBIT_API_KEY / BYBIT_API_SECRET no Render, a operar em PAPEL por seguranca."
+    return ""
+
+
+def get_price():
+    # Tenta sempre, mesmo parado. Nunca fica a 0.
+    # Se a Bybit falhar, mantem o ultimo preco valido.
+    price = exch.public_price(state["settings"]["symbol"])
+    if price is None:
+        return state["price"]
+    return price
+
+
+def round_price(price):
+    return round(float(price), 2)
+
+
+def net_profit(entry, exit_price, side, qty):
+    # Taxas conforme a Bybit: entrada a limite (maker), saida a mercado (taker).
+    gross = (exit_price - entry) * qty if side == "LONG" else (entry - exit_price) * qty
+    entry_fee = abs(entry) * qty * state["fees"]["maker"]
+    exit_fee = abs(exit_price) * qty * state["fees"]["taker"]
+    return gross - entry_fee - exit_fee
+
+
+def active_order(side):
+    for order in state["orders"]:
+        if order["side"] == side and order["status"] == "ACTIVE":
+            return order
+    return None
+
+
+def pending_orders(side):
+    rows = [o for o in state["orders"] if o["side"] == side and o["status"] == "PENDING"]
+    if side == "LONG":
+        rows.sort(key=lambda o: o["price"])
     else:
-        return (e * (1 - FEE_TAKER) - TRAVA_LUCRO_LIQUIDO / q) / (1 + FEE_TAKER)
+        rows.sort(key=lambda o: o["price"], reverse=True)
+    return rows
 
-# ---------- CICLO / GRID V6 (inalterado, so a Qty corrigida) ----------
-def start_cycle(price, ref=None):
-    """Grid V6: Ref no centro. LONG acima, SHORT abaixo.
-    Primeira ordem a step/2 da Ref. Espelho ping-pong."""
-    with state["lock"]:
-        state["running"] = True
-        state["ref"] = ref if ref is not None else price
-        state["price"] = price
-        state["slots"] = []
-        state["cofre_ciclo"] = 0.0
-        state["vantagem"] = 0.0
-        ref = state["ref"]
-        per_side = GRID_TOTAL // 2
-        # QTY CORRIGIDA - SIMULACAO REAL:
-        # Qty POR ORDEM = margem * alavancagem / preco de entrada da ordem
-        # NAO dividir pelo total de ordens. Cada ordem usa a sua margem cheia.
-        for i in range(per_side):
-            entry = ref + (GRID_STEP / 2) + (i * GRID_STEP)
-            qty = round((MARGIN_USDT * LEVERAGE) / entry, 8) if entry > 0 else 0
-            state["slots"].append({
-                "id": f"LONG_{i}", "side": "buy", "entry": round(entry, 2),
-                "qty": qty, "status": "PENDING",
-                "armed": False, "best_net": 0.0,
-            })
-        for i in range(per_side):
-            entry = ref - (GRID_STEP / 2) - (i * GRID_STEP)
-            qty = round((MARGIN_USDT * LEVERAGE) / entry, 8) if entry > 0 else 0
-            state["slots"].append({
-                "id": f"SHORT_{i}", "side": "sell", "entry": round(entry, 2),
-                "qty": qty, "status": "PENDING",
-                "armed": False, "best_net": 0.0,
-            })
-        return True
 
-def stop_cycle(price, manual=True):
-    """Paragem Manual: fecha TUDO ao preco atual (por isso pode fechar negativo).
-    Nao e trava, nao e alvo. E fecho forcado."""
-    with state["lock"]:
-        for s in state["slots"]:
-            if s["status"] == "ACTIVE":
-                _close_slot(s, price, "Paragem Manual")
-        state["running"] = False
-        return True
+def conta_por_lado(side):
+    # Total por lado = PENDING + ACTIVE. Nunca so PENDING.
+    return len([o for o in state["orders"] if o["side"] == side])
 
-def _close_slot(slot, price, motivo):
-    g = _gross(slot["side"], slot["entry"], price, slot["qty"])
-    f = _fee(slot["entry"], price, slot["qty"])
-    n = g - f
-    slot["status"] = "CLOSED"
-    state["balance"] += n
-    state["cofre_ciclo"] += n
-    state["cofre_global"] += n
-    state["history"].append({
-        "side": "LONG" if slot["side"] == "buy" else "SHORT",
-        "entry": slot["entry"], "exit": round(price, 2),
-        "gross": round(g, 4), "fee": round(f, 4),
-        "profit": round(n, 4), "motivo": motivo,
-        "id": slot["id"], "time": _now(),
-    })
-    return n
 
-def _mirror(slot, price):
-    """Espelho V6: quando uma ordem fecha, abre a oposta no mesmo nivel.
-    Ping-pong. Mantido igual, com a Qty corrigida da ordem que fechou."""
-    opp = "sell" if slot["side"] == "buy" else "buy"
-    nid = f"ESP_{slot['id']}_{int(time.time())}"
-    state["slots"].append({
-        "id": nid, "side": opp, "entry": round(price, 2),
-        "qty": slot["qty"], "status": "ACTIVE",
-        "armed": False, "best_net": 0.0,
-    })
+def new_pending(side, price):
+    return {
+        "id": next_order_id(),
+        "side": side,
+        "price": round_price(price),
+        "qty": state["settings"]["qty"],
+        "status": "PENDING",
+        "entry": None,
+        "trailing_armed": False,
+        "best_price": None,
+        "target_price": None,
+        "trailing_price": None,
+    }
 
-# ---------- MONITOR - TRAVA RIGIDA NO LIQUIDO ----------
-def monitor(price):
-    """Chamado a cada tick de preco.
-    1) Alvo fecha SO se net >= 0 (nunca fecha negativo por alvo).
-    2) Trava arma quando net >= 0.002, depois fecha no 1o tick contra (recuo 0).
-    3) Sem trava armada e sem alvo liquido, espera."""
-    with state["lock"]:
-        if not price or price <= 0:
+
+def build_grid(entry_price):
+    settings = state["settings"]
+    step = settings["step"]
+    count = settings["orders_per_side"]
+    orders = []
+    for index in range(1, count + 1):
+        orders.append(new_pending("LONG", entry_price + step * index))
+        orders.append(new_pending("SHORT", entry_price - step * index))
+    return orders
+
+
+def nasce_nova(side):
+    # So nasce 1, e so se total (PENDING + ACTIVE) < QTD_POR_LADO.
+    # Quando uma ACTIVE esta aberta, total = QTD, logo nao nasce nada:
+    # fica 1 ACTIVE + (QTD - 1) PENDING. So nasce 1 quando a ACTIVE
+    # fechar, para voltar a ter QTD PENDING. Nunca 4 quando QTD = 3.
+    settings = state["settings"]
+    step = settings["step"]
+    if conta_por_lado(side) >= settings["orders_per_side"]:
+        return
+    rows = [o for o in state["orders"] if o["side"] == side]
+    if not rows:
+        base = state["entry_price"] if state["entry_price"] is not None else state["price"]
+        if base is None:
             return
+        price = base + step if side == "LONG" else base - step
+        state["orders"].append(new_pending(side, price))
+        return
+    # Nasce 1 atras da ultima da fila, a passo da ultima, para repor.
+    if side == "LONG":
+        last = max(o["price"] for o in rows)
+        state["orders"].append(new_pending(side, last + step))
+    else:
+        last = min(o["price"] for o in rows)
+        state["orders"].append(new_pending(side, last - step))
+
+
+def follow_pending(price, previous_price):
+    # Preco sobe: LONG esperam, SHORT seguem a subir.
+    # Preco desce: SHORT esperam, LONG seguem a descer.
+    # As pendentes nunca mudam o preco sozinhas: seguem o preco atual a passo.
+    if previous_price is None or price == previous_price:
+        return
+    step = state["settings"]["step"]
+    if price > previous_price:
+        shorts = pending_orders("SHORT")
+        for index, order in enumerate(shorts):
+            order["price"] = round_price(price - step * (index + 1))
+    else:
+        longs = pending_orders("LONG")
+        for index, order in enumerate(longs):
+            order["price"] = round_price(price + step * (index + 1))
+
+
+def farthest_pending_close_on_opposite_close(closed_side, closed_activation_price):
+    # Quando a SHORT fecha, a LONG mais distante fecha e nasce onde a SHORT ativou.
+    # Enquanto a SHORT esta ativa e nao fechou, a LONG distante espera, nao fecha.
+    # O mesmo ao contrario para a SHORT distante quando a LONG fecha.
+    opposite = "LONG" if closed_side == "SHORT" else "SHORT"
+    pendings = pending_orders(opposite)
+    if not pendings:
+        return
+    farthest = pendings[-1]
+    state["orders"] = [o for o in state["orders"] if o["id"] != farthest["id"]]
+    new_price = round_price(closed_activation_price)
+    existing = {o["price"] for o in state["orders"] if o["side"] == opposite}
+    step = state["settings"]["step"]
+    while new_price in existing:
+        if opposite == "LONG":
+            new_price = round_price(new_price + step)
+        else:
+            new_price = round_price(new_price - step)
+    state["orders"].append(new_pending(opposite, new_price))
+
+
+def trailing_prices(order, price):
+    step = state["settings"]["step"]
+    entry = order["entry"]
+    if entry is None:
+        return None, None
+    tick = config.TICK_SIZE
+    if order["side"] == "LONG":
+        target = entry + step
+        arm = entry + step * config.TRAILING_ARM_FRACTION
+        if price >= arm:
+            order["trailing_armed"] = True
+            order["best_price"] = price if order["best_price"] is None else max(order["best_price"], price)
+        if order["trailing_armed"] and order["best_price"] is not None:
+            return target, order["best_price"] - tick
+    else:
+        target = entry - step
+        arm = entry - step * config.TRAILING_ARM_FRACTION
+        if price <= arm:
+            order["trailing_armed"] = True
+            order["best_price"] = price if order["best_price"] is None else min(order["best_price"], price)
+        if order["trailing_armed"] and order["best_price"] is not None:
+            return target, order["best_price"] + tick
+    return target, None
+
+
+def open_in_real(order):
+    # Em REAL a ordem so entra na Bybit no instante em que ativa. Em PAPEL simula.
+    if effective_mode() != "REAL":
+        return True
+    return exch.open_limit(state["settings"]["symbol"], order["side"], order["qty"], order["price"])
+
+
+def close_in_real(order):
+    # Em REAL envia ordem MARKET (reduceOnly). Em PAPEL simula.
+    if effective_mode() != "REAL":
+        return True
+    return exch.close_market(state["settings"]["symbol"], order["side"], order["qty"])
+
+
+def close_active(order, price, reason):
+    settings = state["settings"]
+    qty = order["qty"]
+    profit = net_profit(order["entry"], price, order["side"], qty)
+    target, trailing = trailing_prices(order, price)
+    state["orders"] = [o for o in state["orders"] if o["id"] != order["id"]]
+    state["realized_profit"] = round(state["realized_profit"] + profit, 6)
+    if effective_mode() == "PAPEL":
+        state["paper_balance"] = round(settings["initial_paper_balance"] + state["realized_profit"], 6)
+    state["history"].insert(0, {
+        "id": order["id"],
+        "side": order["side"],
+        "entry": order["entry"],
+        "exit": round_price(price),
+        "qty": qty,
+        "profit": round(profit, 6),
+        "target": None if target is None else round_price(target),
+        "trailing": None if trailing is None else round_price(trailing),
+        "reason": reason,
+        "closed_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+    })
+    # A ACTIVE fechou: repoe 1 do mesmo lado para voltar a QTD PENDING.
+    # A troca da mais distante do lado oposto (abaixo) nao aumenta o total:
+    # fecha 1 e nasce 1 no lugar.
+    nasce_nova(order["side"])
+    farthest_pending_close_on_opposite_close(order["side"], order["entry"])
+    state["message"] = order["side"] + " fechada a mercado: " + reason
+
+
+def try_activate(price):
+    for side in ("LONG", "SHORT"):
+        pendings = pending_orders(side)
+        if not pendings:
+            continue
+        nearest = pendings[0]
+        reached = price >= nearest["price"] if side == "LONG" else price <= nearest["price"]
+        if not reached:
+            continue
+        existing = active_order(side)
+        if existing is not None:
+            # Trava por direcao: maximo 1 ACTIVE LONG + 1 ACTIVE SHORT.
+            # Se a anterior ainda esta aberta, fecha a anterior na hora nesse preco
+            # com lucro liquido > 0, so depois ativa a seguinte.
+            profit = net_profit(existing["entry"], price, side, existing["qty"])
+            if profit <= 0:
+                continue
+            if not close_in_real(existing):
+                continue
+            close_active(existing, price, "Nova ativacao na mesma direcao")
+        if not open_in_real(nearest):
+            state["message"] = "REAL: a Bybit recusou a entrada " + side + ". Fica pendente, tenta no proximo preco."
+            continue
+        nearest["status"] = "ACTIVE"
+        nearest["entry"] = nearest["price"]
+        nearest["best_price"] = nearest["price"]
+        # Quando uma ativa, nao nasce nada. Fica 1 ACTIVE + (QTD-1) PENDING.
+        # So nasce 1 quando a ACTIVE fechar (em close_active).
+
+
+def update_trailing_and_close(price):
+    # Trava: arma a 70% do passo. Depois de armada, guarda melhor preco,
+    # recuou 1 tick do melhor, fecha a mercado no milissegundo.
+    # So fecha se lucro liquido > 0 depois das taxas. Nunca fecha no negativo.
+    for side in ("LONG", "SHORT"):
+        order = active_order(side)
+        if order is None:
+            continue
+        target, trailing = trailing_prices(order, price)
+        order["target_price"] = target
+        order["trailing_price"] = trailing
+        should_close = False
+        if trailing is not None:
+            if side == "LONG" and price <= trailing:
+                should_close = True
+            if side == "SHORT" and price >= trailing:
+                should_close = True
+        if should_close:
+            profit = net_profit(order["entry"], price, side, order["qty"])
+            if profit > 0:
+                if close_in_real(order):
+                    close_active(order, price, "Trava")
+
+
+def refresh_live_profit(price):
+    live = 0.0
+    for order in state["orders"]:
+        if order["status"] == "ACTIVE" and order["entry"] is not None:
+            live += net_profit(order["entry"], price, order["side"], order["qty"])
+    state["live_profit"] = round(live, 6)
+
+
+def check_target(price):
+    settings = state["settings"]
+    total = state["realized_profit"] + state["live_profit"]
+    if total >= settings["target_profit"] and settings["target_profit"] > 0:
+        if not state["closing_only"]:
+            state["closing_only"] = True
+            state["message"] = "Meta atingida. Modo FECHAR SO: nao abre mais, nao ativa mais."
+    if state["closing_only"] and active_order("LONG") is None and active_order("SHORT") is None:
+        state["running"] = False
+        state["closing_only"] = False
+        state["message"] = "Meta atingida. Ciclo parado sozinho."
+
+
+def enforce_hard_cap():
+    # Teto duro: nunca mais que QTD_POR_LADO por lado, contando PENDING + ACTIVE.
+    settings = state["settings"]
+    for side in ("LONG", "SHORT"):
+        rows = [o for o in state["orders"] if o["side"] == side]
+        if len(rows) <= settings["orders_per_side"]:
+            continue
+        pendings = pending_orders(side)
+        while len(rows) > settings["orders_per_side"] and pendings:
+            farthest = pendings.pop()
+            state["orders"] = [o for o in state["orders"] if o["id"] != farthest["id"]]
+            rows = [o for o in state["orders"] if o["side"] == side]
+
+
+def process_price(price):
+    with state_lock:
+        previous = state["price"]
+        state["previous_price"] = previous
         state["price"] = price
+        state["last_price_at"] = time.strftime("%H:%M:%S", time.localtime())
+        state["price_history"].append({"t": state["last_price_at"], "price": price})
+        state["price_history"] = state["price_history"][-240:]
+        refresh_live_profit(price)
         if not state["running"]:
             return
-        for slot in list(state["slots"]):
-            if slot["status"] == "PENDING":
-                if slot["side"] == "buy" and price >= slot["entry"]:
-                    slot["status"] = "ACTIVE"
-                elif slot["side"] == "sell" and price <= slot["entry"]:
-                    slot["status"] = "ACTIVE"
-                else:
-                    continue
-            if slot["status"] != "ACTIVE":
-                continue
-            qty = slot["qty"]; entry = slot["entry"]
-            net = _net(slot["side"], entry, price, qty)
-            # Acompanha o melhor LIQUIDO (a trava segue o melhor, nunca desce)
-            if net > slot.get("best_net", 0.0):
-                slot["best_net"] = net
-            # --- ALVO: so fecha se for liquido positivo ---
-            target = entry + GRID_STEP if slot["side"] == "buy" else entry - GRID_STEP
-            hit_target = (price >= target) if slot["side"] == "buy" else (price <= target)
-            if hit_target and net >= 0:
-                _close_slot(slot, price, "GRID V6")
-                _mirror(slot, price)
-                continue
-            # --- TRAVA RIGIDA NO LIQUIDO ---
-            # 1. Arma quando net >= 0.002
-            if net >= TRAVA_LUCRO_LIQUIDO:
-                slot["armed"] = True
-            # 2. Depois de armada, 1 tick contra o melhor liquido -> fecha.
-            # Recuo ZERO: qualquer net abaixo do melhor net registado fecha.
-            if slot.get("armed") and net < slot.get("best_net", 0.0):
-                _close_slot(slot, price, "TRAVA")
-                _mirror(slot, price)
-                continue
-            # Se armada e o preco continua a favor, best_net sobe e ela acompanha.
+        if state["closing_only"]:
+            update_trailing_and_close(price)
+            refresh_live_profit(price)
+            check_target(price)
+            return
+        follow_pending(price, previous)
+        update_trailing_and_close(price)
+        try_activate(price)
+        refresh_live_profit(price)
+        enforce_hard_cap()
+        check_target(price)
 
-def get_state():
-    with state["lock"]:
-        # Tudo o que vai para o ecra e LIQUIDO (net), nunca bruto.
-        live = []
-        for s in state["slots"]:
-            if s["status"] == "ACTIVE":
-                n = _net(s["side"], s["entry"], state["price"], s["qty"])
-                live.append({**s, "pnl_live": round(n, 4)})
-        return {
-            "running": state["running"], "ref": state["ref"],
-            "price": state["price"], "balance": round(state["balance"], 4),
-            "initial_balance": state["initial_balance"],
-            "cofre_ciclo": round(state["cofre_ciclo"], 4),
-            "cofre_global": round(state["cofre_global"], 4),
-            "slots": state["slots"], "live": live,
-            "history": state["history"],
-            "status": "RUNNING" if state["running"] else "PARADO",
-            "paper": PAPER_TRADING,
-            "connected": True,
-            "price_error": state.get("price_error"),
-            "last_price_at": state.get("last_price_at"),
-            "fee_taker": FEE_TAKER,
-            "trava_liquido": TRAVA_LUCRO_LIQUIDO,
-        }
 
-# ---------- PRECO REAL ----------
-def fetch_price():
-    try:
-        req = urllib.request.Request("https://api.kraken.com/0/public/Ticker?pair=XBTUSD", headers={"User-Agent": "ND-Scalping"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode())
-            p = float(d["result"]["XXBTZUSD"]["c"][0])
-            if p > 0:
-                with state["lock"]:
-                    state["price"] = p; state["last_price_at"] = _now(); state["price_error"] = None
-                return p
-    except Exception:
-        pass
-    try:
-        req = urllib.request.Request("https://www.bitstamp.net/api/v2/ticker/btcusd/", headers={"User-Agent": "ND-Scalping"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode())
-            p = float(d["last"])
-            if p > 0:
-                with state["lock"]:
-                    state["price"] = p; state["last_price_at"] = _now(); state["price_error"] = None
-                return p
-    except Exception:
-        pass
-    try:
-        req = urllib.request.Request("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT", headers={"User-Agent": "ND-Scalping"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode())
-            p = float(d["price"])
-            if p > 0:
-                with state["lock"]:
-                    state["price"] = p; state["last_price_at"] = _now(); state["price_error"] = None
-                return p
-    except Exception:
-        pass
-    try:
-        req = urllib.request.Request("https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT", headers={"User-Agent": "ND-Scalping"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode())
-            p = float(d["result"]["list"][0]["lastPrice"])
-            if p > 0:
-                with state["lock"]:
-                    state["price"] = p; state["last_price_at"] = _now(); state["price_error"] = None
-                return p
-    except Exception:
-        pass
-    try:
-        req = urllib.request.Request("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd", headers={"User-Agent": "ND-Scalping"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            d = json.loads(r.read().decode())
-            p = float(d["bitcoin"]["usd"])
-            if p > 0:
-                with state["lock"]:
-                    state["price"] = p; state["last_price_at"] = _now(); state["price_error"] = None
-                return p
-    except Exception:
-        pass
-    with state["lock"]:
-        state["price_error"] = "sem preco - a manter ultimo"
-    return state.get("price", 0.0) or 0.0
+def engine_tick():
+    # O preco vai buscar-se fora do lock, para PARAR / Guardar nao esperarem pela rede.
+    price = get_price()
+    if price is None:
+        return
+    process_price(price)
 
-class MinimalistGridEngine:
-    def __init__(self, *a, **k):
-        self.state = state; self._bg_thread = None; self._bg_stop = threading.Event(); self._bg_running = False
-    def start_cycle(self, price, ref=None):
-        return start_cycle(price, ref)
-    def start(self, price=None, ref=None):
-        return start_cycle(price, ref) if price is not None else True
-    def monitor(self, price):
-        return monitor(price)
-    def tick(self, price):
-        return monitor(price)
-    def update(self, price):
-        return monitor(price)
-    def on_price(self, price):
-        return monitor(price)
-    def stop_cycle(self, price=0, manual=True):
-        return stop_cycle(price, manual)
-    def stop(self, price=0, manual=True):
-        return stop_cycle(price, manual)
-    def get_state(self):
-        return get_state()
-    def get_status(self):
-        return get_state()
-    def status(self):
-        return get_state()
-    def get_history(self):
-        return get_state()["history"]
-    def get_balance(self):
-        return get_state()["balance"]
-    def start_background_loop(self, *a, **k):
-        if self._bg_running:
-            return True
-        self._bg_stop.clear(); self._bg_running = True
-        def _loop():
-            while not self._bg_stop.is_set():
-                try:
-                    p = fetch_price()
-                    if p and p > 0:
-                        monitor(p)
-                except Exception:
-                    pass
-                time.sleep(2)
-        t = threading.Thread(target=_loop, daemon=True, name="nd-background-loop")
-        t.start(); self._bg_thread = t; return True
-    def stop_background_loop(self, *a, **k):
-        self._bg_stop.set(); self._bg_running = False; return True
-    def start_loop(self, *a, **k):
-        return self.start_background_loop(*a, **k)
-    def background_loop(self, *a, **k):
-        return self.start_background_loop(*a, **k)
-    def run(self, *a, **k):
-        return self.start_background_loop(*a, **k)
-    def __getattr__(self, name):
-        if name.startswith("get_") or name in ("status", "state", "balance", "history"):
-            return lambda *a, **k: get_state()
-        return lambda *a, **k: True
 
-GridEngine = MinimalistGridEngine
-TradingEngine = MinimalistGridEngine
-Engine = MinimalistGridEngine
+def engine_loop():
+    while True:
+        try:
+            engine_tick()
+        except Exception:
+            pass
+        time.sleep(config.PRICE_POLL_SECONDS)
+
+
+def start_cycle():
+    if state["running"]:
+        return True, "Ja esta a operar."
+    # Primeiro vai buscar preco, tenta 3 vezes, depois constroi grid.
+    price = None
+    for _ in range(3):
+        price = get_price()
+        if price is not None and price > 0:
+            break
+        time.sleep(config.PRICE_POLL_SECONDS)
+    if price is None or price <= 0:
+        return False, "Sem preco da Bybit. Tenta outra vez."
+    fees = {"maker": config.MAKER_FEE, "taker": config.TAKER_FEE}
+    if effective_mode() == "REAL":
+        symbol = state["settings"]["symbol"]
+        # Cancela limites BTC em REAL no INICIAR, ajusta hedge e alavancagem.
+        exch.cancel_all(symbol)
+        exch.setup_account(symbol, state["settings"]["leverage"])
+        real_fees = exch.fetch_fees(symbol)
+        if real_fees is not None:
+            fees = {"maker": real_fees[0], "taker": real_fees[1]}
+    with state_lock:
+        if state["running"]:
+            return True, "Ja esta a operar."
+        state["fees"] = fees
+        state["entry_price"] = price
+        state["price"] = price
+        state["previous_price"] = price
+        state["orders"] = build_grid(price)
+        state["history"] = []
+        state["realized_profit"] = 0.0
+        state["live_profit"] = 0.0
+        state["paper_balance"] = state["settings"]["initial_paper_balance"]
+        state["running"] = True
+        state["closing_only"] = False
+        state["message"] = "Grid construido a entrada = preco atual. A operar."
+        return True, state["message"]
+
+
+def stop_cycle():
+    with state_lock:
+        state["running"] = False
+        state["closing_only"] = False
+        state["message"] = "Parado."
+        return True, "Parado."
+
+
+def update_settings(data):
+    with state_lock:
+        merged = dict(state["settings"])
+        merged.update(data)
+        # Guarda exatamente o modo recebido em Ajustes.
+        state["settings"] = normalize_settings(merged)
+        return settings_payload()
+
+
+def settings_payload():
+    return {
+        "settings": state["settings"],
+        "saved_mode": state["settings"]["mode"],
+        "effective_mode": effective_mode(),
+        "mode_warning": mode_warning(),
+    }
+
+
+def public_state():
+    settings = state["settings"]
+    balance = state["paper_balance"]
+    if effective_mode() == "REAL":
+        real = exch.available_balance()
+        if real is not None:
+            balance = real
+    total = round(state["realized_profit"] + state["live_profit"], 6)
+    return {
+        "running": state["running"],
+        "closing_only": state["closing_only"],
+        "price": state["price"],
+        "last_price_at": state["last_price_at"],
+        "entry_price": state["entry_price"],
+        "message": state["message"],
+        "settings": settings,
+        "saved_mode": settings["mode"],
+        "effective_mode": effective_mode(),
+        "mode_warning": mode_warning(),
+        "balance": balance,
+        "realized_profit": state["realized_profit"],
+        "live_profit": state["live_profit"],
+        "total_profit": total,
+        "orders": state["orders"],
+        "open": [o for o in state["orders"] if o["status"] == "ACTIVE"],
+        "history": state["history"],
+        "price_history": state["price_history"],
+    }
