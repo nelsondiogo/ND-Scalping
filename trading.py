@@ -1,6 +1,9 @@
 # ND-SCALPING V6 - trading.py
 # Regra Geral. So 3 funcoes mexem nas ordens: nascer_atras, mover_pendentes, ativar_fechar.
 # Ordem de cada volta: 1) ler preco, 2) fechar, 3) ativar, 4) nascer, 5) so depois mover.
+# ATIVAR: uma ativa por lado. Se a LONG ativou e nao fechou (alvo ou trava) e o preco recua ate a SHORT,
+#   a SHORT ativa para lucrar na reversao (e ao contrario). LONG e SHORT estao sempre a 1 passo,
+#   por isso nunca ficam duas a sangrar.
 # PASSO: todas as ordens ficam numa grelha exata (multiplos do passo a partir da primeira).
 #   - nova PENDING nasce da ultima do mesmo lado, a passo exato.
 #   - pendente anda a partir do PROPRIO preco, 1 passo de cada vez, nunca a partir do preco atual.
@@ -216,9 +219,11 @@ def ativar_fechar(preco):
             break
         if mudou:
             continue
-        # 2) ATIVAR por atravessamento. Nunca duas ativas em simultaneo.
-        if not state["closing_only"] and not any(x["status"] == "ACTIVE" for x in state["orders"]):
+        # 2) ATIVAR por atravessamento. Uma ativa por lado: a oposta pode ativar para lucrar na reversao.
+        if not state["closing_only"]:
             for lado in ("LONG", "SHORT"):
+                if any(x["side"] == lado and x["status"] == "ACTIVE" for x in state["orders"]):
+                    continue
                 pend = [x for x in state["orders"] if x["side"] == lado and x["status"] == "PENDING"]
                 if not pend:
                     continue
