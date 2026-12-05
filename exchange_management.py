@@ -1,186 +1,169 @@
 # ND-SCALPING V6 - exchange_management.py
-# Tudo o que fala com a Bybit (ccxt). Uma unica instancia reutilizada,
-# para nao recarregar os mercados a cada segundo.
-
-import os
-import threading
+# Tudo o que fala com a Bybit: preco, taxas, saldo, abrir e fechar posicao.
+# Preco: API publica REST primeiro (sem chaves, sem ccxt), ccxt depois, ultimo valido se falharem.
+import json
 import time
+import urllib.request
 
-import config
+from config import (BYBIT_REST_URL, FEE_MAKER, FEE_TAKER, clean_float, effective_mode,
+                    state)
 
 try:
     import ccxt
 except Exception:
     ccxt = None
 
+import os
 
-_exchange = None
-_exchange_lock = threading.Lock()
-_api_lock = threading.RLock()
-_balance_cache = {"at": 0.0, "value": None}
-
-
-def clean_float(value, fallback):
-    try:
-        number = float(value)
-    except Exception:
-        return fallback
-    if number != number or number in (float("inf"), float("-inf")):
-        return fallback
-    return number
-
-
-def has_bybit_keys():
-    return bool(os.environ.get("BYBIT_API_KEY") and os.environ.get("BYBIT_API_SECRET"))
+_EXCHANGE = None
+_FEES = {"maker": FEE_MAKER, "taker": FEE_TAKER, "at": 0.0}
+_BALANCE = {"value": None, "at": 0.0}
 
 
 def get_exchange():
-    global _exchange
+    global _EXCHANGE
+    if _EXCHANGE is not None:
+        return _EXCHANGE
     if ccxt is None:
         return None
-    with _exchange_lock:
-        if _exchange is None:
-            params = {"enableRateLimit": True, "options": {"defaultType": "swap"}}
-            if has_bybit_keys():
-                params["apiKey"] = os.environ.get("BYBIT_API_KEY")
-                params["secret"] = os.environ.get("BYBIT_API_SECRET")
-            _exchange = ccxt.bybit(params)
-        return _exchange
-
-
-def public_price(symbol):
-    exchange = get_exchange()
-    if exchange is None:
-        return None
     try:
-        with _api_lock:
-            ticker = exchange.fetch_ticker(symbol)
-        price = clean_float(ticker.get("last"), 0.0)
-        if price > 0:
-            return price
-    except Exception:
-        pass
+        _EXCHANGE = ccxt.bybit({
+            "apiKey": os.environ.get("BYBIT_API_KEY", ""),
+            "secret": os.environ.get("BYBIT_API_SECRET", ""),
+            "enableRateLimit": True,
+            "options": {"defaultType": "swap"},
+        })
+        try:
+            _EXCHANGE.load_markets()
+        except Exception:
+            pass
+    except Exception as e:
+        state["bybit_error"] = "ccxt: " + str(e)[:200]
+        return None
+    return _EXCHANGE
+
+
+def fetch_bybit_rest():
+    try:
+        req = urllib.request.Request(BYBIT_REST_URL, headers={"User-Agent": "ND-SCALPING-V6"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        rows = (data.get("result") or {}).get("list") or []
+        if rows:
+            v = clean_float(rows[0].get("lastPrice"), 0.0)
+            if v > 0:
+                return v
+    except Exception as e:
+        state["bybit_error"] = "REST Bybit: " + str(e)[:200]
     return None
 
 
-def available_balance():
-    # Saldo USDT livre. Cache curto: o dashboard pede o estado a cada 0.5s
-    # e a Bybit nao pode ser chamada a essa cadencia.
-    if not has_bybit_keys():
-        return None
-    now = time.time()
-    if now - _balance_cache["at"] < config.BALANCE_CACHE_SECONDS:
-        return _balance_cache["value"]
-    exchange = get_exchange()
-    if exchange is None:
+def fetch_bybit_ccxt():
+    ex = get_exchange()
+    if ex is None:
         return None
     try:
-        with _api_lock:
-            balance = exchange.fetch_balance()
-        value = clean_float(balance.get("USDT", {}).get("free"), 0.0)
-    except Exception:
-        value = None
-    _balance_cache["at"] = now
-    _balance_cache["value"] = value
-    return value
+        t = ex.fetch_ticker(state["settings"]["symbol"])
+        v = clean_float(t.get("last"), 0.0)
+        if v > 0:
+            return v
+    except Exception as e:
+        state["bybit_error"] = "ccxt ticker: " + str(e)[:200]
+    return None
 
 
-def fetch_fees(symbol):
-    # Taxas reais da conta. Devolve (maker, taker) ou None.
-    if not has_bybit_keys():
-        return None
-    exchange = get_exchange()
-    if exchange is None:
-        return None
-    try:
-        with _api_lock:
-            fee = exchange.fetch_trading_fee(symbol)
-        maker = clean_float(fee.get("maker"), None)
-        taker = clean_float(fee.get("taker"), None)
-        if maker is None or taker is None:
-            return None
-        return maker, taker
-    except Exception:
-        return None
+def get_price():
+    # UMA leitura por volta. Nunca devolve 0: se falhar tudo, fica o ultimo preco valido.
+    v = fetch_bybit_rest()
+    if v:
+        state["price_source"] = "Bybit REST"
+        state["bybit_error"] = ""
+        return v
+    v = fetch_bybit_ccxt()
+    if v:
+        state["price_source"] = "Bybit ccxt"
+        state["bybit_error"] = ""
+        return v
+    state["price_source"] = "ultimo preco valido"
+    return state["price"]
 
 
-def cancel_all(symbol):
-    exchange = get_exchange()
-    if exchange is None or not has_bybit_keys():
+def current_fees():
+    # PAPEL/TESTE: taxas padrao da Bybit. REAL: le as taxas reais (cache de 60s).
+    if effective_mode() != "REAL":
+        return FEE_MAKER, FEE_TAKER
+    if time.time() - _FEES["at"] >= 60.0:
+        _FEES["at"] = time.time()
+        ex = get_exchange()
+        if ex is not None:
+            try:
+                d = ex.fetch_trading_fee(state["settings"]["symbol"])
+                if clean_float(d.get("maker"), 0) > 0:
+                    _FEES["maker"] = clean_float(d.get("maker"), _FEES["maker"])
+                if clean_float(d.get("taker"), 0) > 0:
+                    _FEES["taker"] = clean_float(d.get("taker"), _FEES["taker"])
+            except Exception:
+                pass
+    return _FEES["maker"], _FEES["taker"]
+
+
+def get_balance():
+    # Saldo real (USDT livre) em REAL. Devolve None se ainda nao conseguiu ler.
+    if time.time() - _BALANCE["at"] >= 5.0:
+        _BALANCE["at"] = time.time()
+        ex = get_exchange()
+        if ex is not None:
+            try:
+                b = ex.fetch_balance()
+                _BALANCE["value"] = float((b.get("USDT") or {}).get("free") or 0)
+            except Exception:
+                pass
+    return _BALANCE["value"]
+
+
+def preparar_conta():
+    # Antes de iniciar em REAL: hedge mode, alavancagem, cancelar ordens antigas.
+    if effective_mode() != "REAL":
+        return
+    s = state["settings"]
+    ex = get_exchange()
+    if ex is None:
         return
     try:
-        with _api_lock:
-            exchange.cancel_all_orders(symbol)
+        try:
+            ex.set_position_mode(True, s["symbol"])
+        except Exception:
+            pass
+        try:
+            ex.set_leverage(s["leverage"], s["symbol"])
+        except Exception:
+            pass
+        ex.cancel_all_orders(s["symbol"])
     except Exception:
         pass
 
 
-def setup_account(symbol, leverage):
-    # LONG e SHORT ativos ao mesmo tempo exigem modo hedge (positionIdx 1 e 2).
-    # Se a conta ja esta em hedge ou com esta alavancagem, a Bybit devolve
-    # erro "not modified": ignorado.
-    exchange = get_exchange()
-    if exchange is None or not has_bybit_keys():
-        return
-    with _api_lock:
-        try:
-            exchange.set_position_mode(True, symbol)
-        except Exception:
-            pass
-        try:
-            exchange.set_leverage(leverage, symbol)
-        except Exception:
-            pass
-
-
-def _was_filled(exchange, symbol, order):
-    filled = order.get("filled")
-    if filled:
-        return True
-    try:
-        time.sleep(0.2)
-        info = exchange.fetch_order(order.get("id"), symbol)
-        return bool(info.get("filled"))
-    except Exception:
-        # Nao deu para confirmar. Assume preenchida: pior caso e uma ACTIVE
-        # sem posicao, que o fecho reduceOnly recusa. O contrario deixaria
-        # uma posicao real sem gestao.
-        return True
-
-
-def open_limit(symbol, side, qty, price):
-    # Entra a limite, so no instante em que a ordem ativa. IOC: o que nao
-    # preencher na hora cancela, nao fica ordem esquecida no livro.
-    exchange = get_exchange()
-    if exchange is None or not has_bybit_keys():
+def abrir_posicao(lado, qty, preco):
+    # So as ativas entram na Bybit: entra a limite (IOC). True se o pedido foi enviado.
+    ex = get_exchange()
+    if ex is None:
         return False
     try:
-        with _api_lock:
-            exchange.load_markets()
-            amount = float(exchange.amount_to_precision(symbol, qty))
-            limit_price = float(exchange.price_to_precision(symbol, price))
-            params = {"positionIdx": 1 if side == "LONG" else 2, "timeInForce": "IOC"}
-            order = exchange.create_order(
-                symbol, "limit", "buy" if side == "LONG" else "sell", amount, limit_price, params
-            )
-            return _was_filled(exchange, symbol, order)
+        ex.create_limit_order(state["settings"]["symbol"], "buy" if lado == "LONG" else "sell", qty,
+                              preco, {"timeInForce": "IOC", "reduceOnly": False})
+        return True
     except Exception:
         return False
 
 
-def close_market(symbol, side, qty):
-    # Fecha a mercado. reduceOnly: nunca abre posicao contraria por engano.
-    exchange = get_exchange()
-    if exchange is None or not has_bybit_keys():
+def fechar_posicao(lado, qty):
+    # Fecha a mercado, reduceOnly. True se o pedido foi enviado.
+    ex = get_exchange()
+    if ex is None:
         return False
     try:
-        with _api_lock:
-            exchange.load_markets()
-            amount = float(exchange.amount_to_precision(symbol, qty))
-            params = {"positionIdx": 1 if side == "LONG" else 2, "reduceOnly": True}
-            exchange.create_order(
-                symbol, "market", "sell" if side == "LONG" else "buy", amount, None, params
-            )
+        ex.create_market_order(state["settings"]["symbol"], "sell" if lado == "LONG" else "buy", qty,
+                               {"reduceOnly": True})
         return True
     except Exception:
         return False
