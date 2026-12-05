@@ -1,30 +1,97 @@
 # ND-SCALPING V6 - config.py
-# Constantes e definicoes por defeito. Nenhum preco fixo aqui:
-# a entrada e sempre o preco atual quando se carrega INICIAR.
-
+# Constantes, estado partilhado e ajustes. Nao faz rede, nao mexe em ordens.
+import math
 import os
+import threading
 
-# Taxas da Bybit (fracao). Valores do escalao base (Non-VIP) de futuros USDT:
-# maker 0.02%, taker 0.055%. Em REAL, ao INICIAR, o bot tenta ler as taxas
-# reais da tua conta e usa essas. Podes forcar valores com variaveis de ambiente.
-MAKER_FEE = float(os.environ.get("BYBIT_MAKER_FEE", "0.0002"))
-TAKER_FEE = float(os.environ.get("BYBIT_TAKER_FEE", "0.00055"))
+TICK = 0.1
+SYMBOL = "BTC/USDT:USDT"
+BYBIT_REST_URL = "https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT"
+FEE_MAKER = 0.0002   # Bybit futuros 0,02% maker
+FEE_TAKER = 0.00055  # Bybit futuros 0,055% taker
 
-# 1 tick do BTCUSDT (futuros USDT) na Bybit = 0.1
-TICK_SIZE = float(os.environ.get("BYBIT_TICK_SIZE", "0.1"))
-
-PRICE_POLL_SECONDS = 1.0
-TRAILING_ARM_FRACTION = 0.7
-BALANCE_CACHE_SECONDS = 5.0
-
-DEFAULT_SETTINGS = {
-    "step": 40.0,
-    "orders_per_side": 3,
-    "qty": 0.001,
-    "target_profit": 10.0,
-    "leverage": 10,
-    "mode": "PAPEL",
-    # Futuros perpetuos USDT (LONG e SHORT). "BTC/USDT" sem ":USDT" e spot.
-    "symbol": "BTC/USDT:USDT",
-    "initial_paper_balance": 1000.0,
+state = {
+    "running": False,
+    "closing_only": False,
+    "entry_price": None,
+    "price": None,
+    "last_price_at": None,
+    "price_source": "",
+    "bybit_error": "",
+    "message": "Pronto. Carrega INICIAR para construir o grid ao preco atual.",
+    "settings": {
+        "step": 40.0,
+        "orders_per_side": 3,
+        "qty": 0.001,
+        "target_profit": 10.0,
+        "leverage": 10,
+        "mode": "PAPEL",
+        "symbol": SYMBOL,
+        "initial_paper_balance": 1000.0,
+    },
+    "realized_profit": 0.0,
+    "live_profit": 0.0,
+    "taxas_abertura_pagas": 0.0,
+    "history": [],
+    "orders": [],
+    "price_history": [],
+    "next_id": 0,
 }
+state_lock = threading.Lock()
+
+
+def clean_float(v, fallback):
+    try:
+        n = float(v)
+    except Exception:
+        return fallback
+    return n if math.isfinite(n) else fallback
+
+
+def qtd_por_lado(v):
+    # Qtd por lado so inteiro, min 1. Se vier 0.6, forca para 3.
+    try:
+        n = float(v)
+    except Exception:
+        return 3
+    if not math.isfinite(n) or n < 1:
+        return 3
+    return int(n)
+
+
+def round_price(p):
+    return round(round(float(p) / TICK) * TICK, 1)
+
+
+def normalize_settings(raw):
+    raw = raw or {}
+    s = dict(state["settings"])
+    # Passo sempre multiplo do tick (0.1), para a grelha ficar exata: nunca 49.20.
+    passo = max(clean_float(raw.get("step"), s["step"]), TICK)
+    s["step"] = max(round_price(passo), TICK)
+    s["orders_per_side"] = qtd_por_lado(raw.get("orders_per_side", s["orders_per_side"]))
+    s["qty"] = max(clean_float(raw.get("qty"), s["qty"]), 0.0)
+    s["target_profit"] = max(clean_float(raw.get("target_profit"), s["target_profit"]), 0.0)
+    s["leverage"] = max(int(clean_float(raw.get("leverage"), s["leverage"])), 1)
+    modo = str(raw.get("mode", s["mode"])).upper()
+    s["mode"] = modo if modo in ("PAPEL", "REAL", "TESTE") else "PAPEL"
+    s["symbol"] = SYMBOL
+    return s
+
+
+def has_keys():
+    return bool(os.environ.get("BYBIT_API_KEY") and os.environ.get("BYBIT_API_SECRET"))
+
+
+def effective_mode():
+    # Um so modo: guardado = ativo. Unica excecao: REAL sem chaves -> PAPEL, com erro visivel.
+    saved = state["settings"]["mode"]
+    if saved == "REAL" and not has_keys():
+        return "PAPEL"
+    return saved
+
+
+def mode_warning():
+    if state["settings"]["mode"] == "REAL" and not has_keys():
+        return "Modo guardado: REAL. Sem BYBIT_API_KEY / BYBIT_API_SECRET no Render, a operar em PAPEL por seguranca."
+    return ""
