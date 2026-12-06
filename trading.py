@@ -19,8 +19,8 @@
 import time
 
 from config import (TICK, effective_mode, mode_warning, round_price, state, state_lock)
-from exchange_management import (abrir_posicao, current_fees, fechar_posicao, get_balance,
-                                 get_price, preparar_conta)
+from exchange_management import (abrir_posicao, current_fees, fechar_posicao, get_balance, get_price,
+                                 obter_posicoes, preparar_conta, refrescar_taxas, saldo_real)
 
 
 # ---------------------------------------------------------------- calculos
@@ -209,13 +209,14 @@ def ativar_fechar(preco):
                 atravessou = preco >= perto["price"] if lado == "LONG" else preco <= perto["price"]
                 if not atravessou:
                     continue
-                if effective_mode() == "REAL" and not abrir_posicao(lado, perto["qty"], round_price(perto["price"])):
+                if effective_mode() == "REAL" and not abrir_posicao(lado, perto["qty"], preco):
                     continue
                 perto["status"] = "ACTIVE"
                 perto["entry"] = perto["price"]
                 perto["best_price"] = perto["price"]
-                maker, _t = current_fees()
-                perto["taxa_abertura"] = abs(perto["entry"]) * perto["qty"] * maker
+                maker, taker = current_fees()
+                taxa = taker if effective_mode() == "REAL" else maker   # REAL entra a cruzar o preco
+                perto["taxa_abertura"] = abs(perto["entry"]) * perto["qty"] * taxa
                 perto["taxa_abertura_paga"] = True
                 state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + perto["taxa_abertura"], 6)
                 mudou = True
@@ -275,6 +276,40 @@ def engine_loop():
         time.sleep(1.0)
 
 
+def conferir_posicoes():
+    # REAL: compara as posicoes da Bybit com as ativas do robo. So avisa, nao corrige.
+    pos = obter_posicoes()
+    if pos is None:
+        return
+    esp = {"LONG": 0.0, "SHORT": 0.0}
+    for o in list(state["orders"]):
+        if o["status"] == "ACTIVE":
+            esp[o["side"]] += o["qty"]
+    q = state["settings"]["qty"]
+    if any(abs(pos[l] - esp[l]) > q / 2 for l in ("LONG", "SHORT")):
+        state["pos_aviso"] = "Posicao na Bybit diferente do robo: Bybit LONG %.4f / SHORT %.4f, robo LONG %.4f / SHORT %.4f" % (
+            pos["LONG"], pos["SHORT"], esp["LONG"], esp["SHORT"])
+    else:
+        state["pos_aviso"] = ""
+
+
+def conta_loop():
+    # Segundo plano (a cada 5s, so em REAL): saldo real, taxas reais, posicoes. A rede nunca bloqueia o motor.
+    n = 0
+    while True:
+        try:
+            if effective_mode() == "REAL":
+                get_balance()
+                if n % 12 == 0:
+                    refrescar_taxas()
+                if state["running"]:
+                    conferir_posicoes()
+            n += 1
+        except Exception:
+            pass
+        time.sleep(5.0)
+
+
 # ---------------------------------------------------------------- iniciar / parar
 
 def construir_grid(preco):
@@ -314,7 +349,12 @@ def iniciar_robo():
         time.sleep(1.0)
     if preco is None or preco <= 0:
         return False, "Sem preco da Bybit. Verifica a net / Render. Erro: " + (state["bybit_error"] or "sem resposta"), 503
-    preparar_conta()
+    if effective_mode() == "REAL":
+        ok, erro = preparar_conta()
+        if not ok:
+            with state_lock:
+                state["message"] = "REAL nao iniciado. " + erro
+            return False, state["message"], 503
     with state_lock:
         if state["running"]:
             return True, "Ja esta a operar.", 200
@@ -335,16 +375,14 @@ def public_state():
     s = state["settings"]
     maker, taker = current_fees()
     total = lucro_total()
-    saldo = saldo_papel()
-    if effective_mode() == "REAL":
-        real = get_balance()
-        if real is not None:
-            saldo = real
+    real_mode = effective_mode() == "REAL"
+    saldo = saldo_real() if real_mode else saldo_papel()      # REAL sem leitura: None (nunca valor de papel)
+    erros = " | ".join(x for x in (state["conta_error"], state["ordem_error"], state["pos_aviso"]) if x) if real_mode else ""
     return {
         "running": state["running"], "closing_only": state["closing_only"],
         "price": state["price"], "preco_atual": state["price"], "entry_price": state["entry_price"],
         "last_price_at": state["last_price_at"], "price_source": state["price_source"],
-        "bybit_error": state["bybit_error"], "bybit_ok": state["price"] is not None,
+        "bybit_error": state["bybit_error"], "conta_error": erros, "bybit_ok": state["price"] is not None,
         "message": state["message"], "settings": s, "saved_mode": s["mode"],
         "effective_mode": effective_mode(), "mode_warning": mode_warning(),
         "maker_fee": maker, "taker_fee": taker, "balance": saldo,
