@@ -17,7 +17,10 @@ state = {
     "price": None,
     "last_price_at": None,
     "price_source": "",
-    "bybit_error": "",
+    "bybit_error": "",      # erro a ler o preco publico
+    "conta_error": "",      # erro de ligacao a conta (chaves, saldo, modo hedge, alavancagem)
+    "ordem_error": "",      # ultimo erro ao abrir/fechar uma posicao em REAL
+    "pos_aviso": "",        # posicao na Bybit diferente da do robo
     "message": "Pronto. Carrega INICIAR para construir o grid ao preco atual.",
     "settings": {
         "step": 40.0,
@@ -79,8 +82,14 @@ def normalize_settings(raw):
     return s
 
 
+def chaves():
+    # Sem espacos nem quebras de linha: chave colada com espaco no fim e a causa mais comum de "chave invalida".
+    return (os.environ.get("BYBIT_API_KEY") or "").strip(), (os.environ.get("BYBIT_API_SECRET") or "").strip()
+
+
 def has_keys():
-    return bool(os.environ.get("BYBIT_API_KEY") and os.environ.get("BYBIT_API_SECRET"))
+    k, s = chaves()
+    return bool(k and s)
 
 
 def effective_mode():
