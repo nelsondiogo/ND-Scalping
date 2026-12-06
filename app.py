@@ -8,7 +8,8 @@ import threading
 from flask import Flask, Response, jsonify, request
 
 from config import effective_mode, mode_warning, normalize_settings, state, state_lock
-from trading import engine_loop, iniciar_robo, parar_robo, public_state
+from exchange_management import diagnostico
+from trading import conta_loop, engine_loop, iniciar_robo, parar_robo, public_state
 
 app = Flask(__name__)
 
@@ -29,6 +30,12 @@ def api_state():
 def api_start():
     ok, message, code = iniciar_robo()
     return jsonify({"ok": ok, "message": message, "bybit_error": state["bybit_error"]}), code
+
+
+@app.route("/api/diagnostico", methods=["POST"])
+def api_diagnostico():
+    # So leitura: nao altera nada na conta. Mostra passo a passo onde a ligacao falha.
+    return jsonify({"passos": diagnostico()})
 
 
 @app.route("/api/stop", methods=["POST"])
@@ -111,6 +118,7 @@ PAGE = r"""
   <div class="message" id="message">Pronto.</div>
   <div class="warning" id="modeWarning"></div>
   <div class="warning" id="bybitError"></div>
+  <div class="warning" id="contaError"></div>
   <div class="tabs">
     <button class="tab active" data-tab="dashboard">Dashboard</button>
     <button class="tab" data-tab="mercado">Mercado</button>
@@ -157,6 +165,8 @@ PAGE = r"""
       <div class="field"><label>Modo</label><select id="setMode"><option value="PAPEL">PAPEL</option><option value="REAL">REAL</option><option value="TESTE">TESTE</option></select></div>
       <div class="label" id="saveResult"></div>
       <button class="save" onclick="saveSettings()">Guardar Ajustes</button>
+      <button class="save" style="margin-top:10px;background:#2a2a2a;color:#fff" onclick="testBybit()">Testar ligacao Bybit</button>
+      <div id="diagResult" class="label" style="margin-top:10px"></div>
     </div>
   </section>
 </main>
@@ -183,11 +193,11 @@ function render() {
   current.price = current.preco_atual != null ? current.preco_atual : current.price;
   document.getElementById("message").textContent = current.message || "";
   var liveCls = profitClass(current.live_profit);
-  document.getElementById("statusLine").innerHTML = "<span>Hora: <b>" + (current.last_price_at || "--") + "</b></span><span>Preco: <b>" + fmt(current.price) + "</b></span><span>Conta: <b>" + money(current.balance) + "</b></span><span>Operacao: <b>" + (current.running ? "A operar" : "Parado") + (current.closing_only ? " - FECHAR SO" : "") + "</b></span><span>P&amp;L vivo: <b class='live " + liveCls + "'>" + money(current.live_profit) + "</b></span><span>Fonte: <b>" + (current.price_source || "--") + "</b></span>";
+  document.getElementById("statusLine").innerHTML = "<span>Hora: <b>" + (current.last_price_at || "--") + "</b></span><span>Preco: <b>" + fmt(current.price) + "</b></span><span>Conta: <b>" + (current.balance === null ? "--" : money(current.balance)) + "</b></span><span>Operacao: <b>" + (current.running ? "A operar" : "Parado") + (current.closing_only ? " - FECHAR SO" : "") + "</b></span><span>P&amp;L vivo: <b class='live " + liveCls + "'>" + money(current.live_profit) + "</b></span><span>Fonte: <b>" + (current.price_source || "--") + "</b></span>";
   document.getElementById("pillMode").textContent = "Modo: " + (current.effective_mode || current.settings.mode);
   var btn = document.getElementById("mainBtn");
   if (btn) { btn.textContent = current.running ? "PARAR ROBO" : "INICIAR BOT"; btn.className = "bigbtn " + (current.running ? "stop" : "start"); }
-  document.getElementById("balance").textContent = money(current.balance);
+  document.getElementById("balance").textContent = current.balance === null ? "--" : money(current.balance);
   document.getElementById("balance").className = "big " + (Number(current.balance) < 0 ? "negative" : "");
   document.getElementById("totalProfit").textContent = money(current.total_profit);
   document.getElementById("totalProfit").className = "big " + (Number(current.total_profit) < 0 ? "negative" : "positive");
@@ -200,6 +210,7 @@ function render() {
   document.getElementById("modeLabel").textContent = current.effective_mode || current.settings.mode;
   document.getElementById("savedModeLabel").textContent = "Guardado: " + (current.saved_mode || current.settings.mode);
   document.getElementById("modeWarning").textContent = current.mode_warning || "";
+  document.getElementById("contaError").textContent = current.conta_error ? ("Conta Bybit: " + current.conta_error) : "";
   document.getElementById("bybitError").textContent = current.bybit_error ? ("Sem leitura Bybit: " + current.bybit_error + " - a tentar outra vez a cada segundo.") : "";
   document.getElementById("openList").innerHTML = current.open.length ? current.open.map(function(o) { var t = o.side === "LONG" ? Number(o.entry) + Number(current.settings.step) : Number(o.entry) - Number(current.settings.step); return "<div class=order><span>" + o.side + " · " + o.status + "</span><span>" + fmt(o.entry) + " &#8594; " + fmt(t) + "</span><span class='profit " + profitClass(netLive(o)) + "'>" + money(netLive(o)) + "</span></div>"; }).join("") : "Sem ordens ACTIVE.";
   renderGrid();
@@ -263,6 +274,22 @@ async function saveSettings() {
   if (el) el.textContent = "Guardado: " + saved;
   await loadState();
 }
+async function testBybit() {
+  const el = document.getElementById("diagResult");
+  el.textContent = "A testar...";
+  try {
+    const r = await fetch("/api/diagnostico", { method: "POST" });
+    const d = await r.json();
+    el.textContent = "";
+    d.passos.forEach(function(p) {
+      const row = document.createElement("div");
+      row.style.margin = "8px 0";
+      row.style.color = p.ok ? "#00e676" : "#ff5252";
+      row.textContent = (p.ok ? "OK  " : "ERRO  ") + p.passo + ": " + p.detalhe;
+      el.appendChild(row);
+    });
+  } catch (e) { el.textContent = "Erro ao testar: " + e; }
+}
 async function startBot() { const r = await fetch("/api/start", { method: "POST" }); if (!r.ok) { try { const d = await r.json(); document.getElementById("message").textContent = d.message || "Sem preco da Bybit."; } catch (e) {} } await loadState(); }
 async function stopBot() { await fetch("/api/stop", { method: "POST" }); await loadState(); }
 async function toggleBot() { if (current && current.running) { await stopBot(); } else { await startBot(); } }
@@ -320,5 +347,6 @@ loadState();
 
 if __name__ == "__main__":
     threading.Thread(target=engine_loop, daemon=True).start()
+    threading.Thread(target=conta_loop, daemon=True).start()
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
