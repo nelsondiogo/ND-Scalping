@@ -49,9 +49,16 @@ def api_settings():
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
         with state_lock:
+            antigo = state["settings"]["mode"]
             merged = dict(state["settings"])
             merged.update(data)
             state["settings"] = normalize_settings(merged)
+            novo = state["settings"]["mode"]
+            if state["running"] and novo != antigo:
+                # Nunca muda de modo a meio: as ordens do grid pertencem ao modo em que comecou.
+                state["running"] = False
+                state["closing_only"] = False
+                state["message"] = "Modo mudou de " + antigo + " para " + novo + ": robo parado. Carrega INICIAR para recomecar."
     return jsonify({"ok": True, "settings": state["settings"], "saved_mode": state["settings"]["mode"],
                     "effective_mode": effective_mode(), "mode_warning": mode_warning()})
 
