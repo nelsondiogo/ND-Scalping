@@ -14,9 +14,10 @@
 # ATIVAR: LONG ativa com preco >= inicio. SHORT ativa com preco <= inicio.
 # FECHAR: ao passar o alvo (entrada +/- passo) fecha com lucro; antes do alvo fecha pela trava
 #   (arma com lucro >= 0, guarda o melhor preco, recuou 1 tick fecha a mercado). So fecha com lucro.
-# LUCRO: vivo = passos a favor - taxa de fecho. Taxa de abertura e paga ao ativar (sai do obtido logo).
-#   obtido = passos fechados - taxa de fecho - taxas de abertura ja pagas.
-#   total = obtido + vivo. Saldo PAPEL = 1000 + total. Uma so formula.
+# LUCRO: vivo = passos a favor - taxa de fecho. Abertura ja foi paga: sai do saldo, nao do lucro.
+#   obtido = soma das operacoes fechadas (passos - taxa de fecho). Fixo: so muda quando uma ordem fecha.
+#   O historico soma exatamente o obtido. total = obtido + vivo.
+#   Saldo PAPEL = 1000 + total - taxas de abertura pagas.
 import time
 
 from config import (TICK, effective_mode, mode_warning, round_price, state, state_lock)
@@ -49,12 +50,14 @@ def calc_vivo(preco):
 
 
 def lucro_total():
-    # Lucro total = lucro obtido + lucro vivo. Nada escondido: a taxa de abertura ja saiu do obtido ao ativar.
+    # Lucro total = lucro obtido + lucro vivo. So isto.
     return round(state["realized_profit"] + state["live_profit"], 6)
 
 
 def saldo_papel():
-    return round(state["settings"]["initial_paper_balance"] + lucro_total(), 6)
+    # A taxa de abertura e paga no inicio, como a Bybit: sai do saldo, nao do lucro.
+    # Saldo PAPEL = saldo inicial + lucro total - taxas de abertura pagas.
+    return round(state["settings"]["initial_paper_balance"] + lucro_total() - state["taxas_abertura_pagas"], 6)
 
 
 # ---------------------------------------------------------------- grelha
@@ -220,9 +223,8 @@ def ativar_fechar(preco):
                 taxa = taker if effective_mode() == "REAL" else maker   # REAL entra a cruzar o preco
                 perto["taxa_abertura"] = abs(perto["entry"]) * perto["qty"] * taxa
                 perto["taxa_abertura_paga"] = True
-                # A taxa de abertura e paga no inicio, como a Bybit: sai logo do lucro obtido (e do saldo).
+                # A taxa de abertura e paga no inicio (sai do saldo). O lucro obtido so muda quando uma ordem fecha.
                 state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + perto["taxa_abertura"], 6)
-                state["realized_profit"] = round(state["realized_profit"] - perto["taxa_abertura"], 6)
                 mudou = True
                 break
         if not mudou:
