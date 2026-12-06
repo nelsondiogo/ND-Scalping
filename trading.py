@@ -14,8 +14,9 @@
 # ATIVAR: LONG ativa com preco >= inicio. SHORT ativa com preco <= inicio.
 # FECHAR: ao passar o alvo (entrada +/- passo) fecha com lucro; antes do alvo fecha pela trava
 #   (arma com lucro >= 0, guarda o melhor preco, recuou 1 tick fecha a mercado). So fecha com lucro.
-# LUCRO: vivo = passos a favor - taxa de fecho. Taxa de abertura ja foi paga ao ativar.
-#   total = obtido + vivo - taxas de abertura. Saldo PAPEL = 1000 + total. Uma so formula.
+# LUCRO: vivo = passos a favor - taxa de fecho. Taxa de abertura e paga ao ativar (sai do obtido logo).
+#   obtido = passos fechados - taxa de fecho - taxas de abertura ja pagas.
+#   total = obtido + vivo. Saldo PAPEL = 1000 + total. Uma so formula.
 import time
 
 from config import (TICK, effective_mode, mode_warning, round_price, state, state_lock)
@@ -48,7 +49,8 @@ def calc_vivo(preco):
 
 
 def lucro_total():
-    return round(state["realized_profit"] + state["live_profit"] - state["taxas_abertura_pagas"], 6)
+    # Lucro total = lucro obtido + lucro vivo. Nada escondido: a taxa de abertura ja saiu do obtido ao ativar.
+    return round(state["realized_profit"] + state["live_profit"], 6)
 
 
 def saldo_papel():
@@ -188,8 +190,8 @@ def ativar_fechar(preco):
                 o["trailing_price"] = trava
             passou_alvo = preco >= alvo if lado == "LONG" else preco <= alvo
             bateu_trava = trava is not None and (preco <= trava if lado == "LONG" else preco >= trava)
-            # Fecha com lucro. Ativa que nao da lucro fica parada a sangrar, nao fecha no negativo.
-            if lucro <= 0 or not (passou_alvo or bateu_trava):
+            # Passou o alvo: fecha e paga a taxa. Ponto. A trava so fecha com lucro (nunca no negativo).
+            if not passou_alvo and not (bateu_trava and lucro > 0):
                 continue
             if effective_mode() == "REAL" and not fechar_posicao(lado, o["qty"]):
                 continue
@@ -218,7 +220,9 @@ def ativar_fechar(preco):
                 taxa = taker if effective_mode() == "REAL" else maker   # REAL entra a cruzar o preco
                 perto["taxa_abertura"] = abs(perto["entry"]) * perto["qty"] * taxa
                 perto["taxa_abertura_paga"] = True
+                # A taxa de abertura e paga no inicio, como a Bybit: sai logo do lucro obtido (e do saldo).
                 state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + perto["taxa_abertura"], 6)
+                state["realized_profit"] = round(state["realized_profit"] - perto["taxa_abertura"], 6)
                 mudou = True
                 break
         if not mudou:
