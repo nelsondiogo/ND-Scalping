@@ -135,7 +135,7 @@ PAGE = r"""
   <section class="panel active" id="panel-dashboard">
     <div class="actions"><button class="bigbtn start" id="mainBtn" onclick="toggleBot()">INICIAR BOT</button></div>
     <div class="grid">
-      <div class="card"><div class="label">Saldo</div><div class="big" id="balance">--</div></div>
+      <div class="card"><div class="label">Saldo</div><div class="big" id="balance">--</div><div class="label" id="balanceNote"></div></div>
       <div class="card"><div class="label">Lucro total</div><div class="big" id="totalProfit">--</div></div>
       <div class="card"><div class="label">Preco vivo</div><div class="big" id="livePrice">--</div><div class="label" id="priceSource"></div></div>
       <div class="card"><div class="label">Lucro obtido</div><div class="big" id="realized">--</div></div>
@@ -179,7 +179,7 @@ PAGE = r"""
 </main>
 <script>
 let current = null;
-function money(v) { return Number(v || 0).toFixed(2) + " USDT"; }
+function money(v) { return Number(v || 0).toFixed(4) + " USDT"; }
 function fmt(v) { return Number(v || 0).toFixed(2); }
 function profitClass(v) { return Number(v) < 0 ? "negative" : "positive"; }
 function showTab(name) {
@@ -206,6 +206,7 @@ function render() {
   if (btn) { btn.textContent = current.running ? "PARAR ROBO" : "INICIAR BOT"; btn.className = "bigbtn " + (current.running ? "stop" : "start"); }
   document.getElementById("balance").textContent = current.balance === null ? "--" : money(current.balance);
   document.getElementById("balance").className = "big " + (Number(current.balance) < 0 ? "negative" : "");
+  document.getElementById("balanceNote").textContent = current.effective_mode === "REAL" ? "Saldo da carteira Bybit" : (Number(current.settings.initial_paper_balance).toFixed(0) + " + lucro total - taxas de abertura pagas (" + fmt(current.taxas_abertura_pagas) + ")");
   document.getElementById("totalProfit").textContent = money(current.total_profit);
   document.getElementById("totalProfit").className = "big " + (Number(current.total_profit) < 0 ? "negative" : "positive");
   document.getElementById("livePrice").textContent = current.price ? Number(current.price).toFixed(2) : "--";
@@ -312,7 +313,8 @@ function renderHistory() {
   rows.forEach(function(h) { if (h.side === "LONG") longTotal += Number(h.profit); else shortTotal += Number(h.profit); });
   const total = longTotal + shortTotal;
   const base = Number(current.settings.initial_paper_balance) || 1;
-  document.getElementById("historyTotals").innerHTML = "<p>LONG: " + money(longTotal) + " | SHORT: " + money(shortTotal) + " | Total: " + money(total) + " (" + (total / base * 100).toFixed(2) + "% sobre saldo da operacao)</p>";
+  const allTotal = current.history.reduce(function(s, h) { return s + Number(h.profit); }, 0);
+  document.getElementById("historyTotals").innerHTML = "<p>LONG: " + money(longTotal) + " | SHORT: " + money(shortTotal) + " | Total: " + money(total) + " (" + (total / base * 100).toFixed(2) + "% sobre saldo da operacao)</p><p>Todas as ordens fechadas (sem filtro) = Lucro obtido: <b>" + money(allTotal) + "</b></p>";
   document.getElementById("historyRows").innerHTML = rows.length ? rows.map(function(h) { var hora = String(h.closed_at || "").slice(11) || String(h.closed_at || ""); return "<div class=histrow><div><b>" + h.side + "</b> · " + hora + " · <span class='" + profitClass(h.profit) + "'>" + money(h.profit) + "</span></div><div><small>" + fmt(h.entry) + " &#8594; " + fmt(h.exit) + " · Alvo real / Trava real: " + (h.target === null ? "--" : fmt(h.target)) + " / " + (h.trailing === null ? "--" : fmt(h.trailing)) + "</small></div></div>"; }).join("") : "Sem historico.";
 }
 document.getElementById("filterDay").addEventListener("change", renderHistory);
