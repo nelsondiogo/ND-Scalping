@@ -1,4 +1,4 @@
-# ND-SCALPING V6 - exchange_management.py
+# ND-SCALPING V7 - exchange_management.py
 # Tudo o que fala com a Bybit: preco, taxas, saldo, posicoes, abrir e fechar, diagnostico.
 # Preco: API publica REST primeiro (sem chaves, sem ccxt), ccxt depois, ultimo valido se falharem.
 # Conta (REAL): nada falha em silencio. Todos os erros vao para state e aparecem no dashboard.
@@ -149,12 +149,27 @@ def refrescar_taxas():
 
 
 def _extrair_usdt(b):
+    # 1) ccxt ja parseado: {"USDT": {"total": x, "free": y}}
     u = b.get("USDT") or {}
     for k in ("total", "free"):
         if u.get(k) is not None:
             return float(u[k])
     t = (b.get("total") or {}).get("USDT")
-    return float(t) if t is not None else None
+    if t is not None:
+        return float(t)
+    # 2) resposta bruta v5 (UNIFIED/CONTRACT): info.list[].coin[] com walletBalance / equity / availableToWithdraw.
+    #    E o que acontecia antes: em conta UNIFIED o ccxt nao preenchia "USDT" e devolvia None.
+    try:
+        for acc in (b.get("info") or {}).get("list") or []:
+            for coin in acc.get("coin") or []:
+                if str(coin.get("coin")) == "USDT":
+                    for k in ("walletBalance", "equity", "availableToWithdraw"):
+                        v = clean_float(coin.get(k), 0.0)
+                        if v > 0:
+                            return v
+    except Exception:
+        pass
+    return None
 
 
 def get_balance():
