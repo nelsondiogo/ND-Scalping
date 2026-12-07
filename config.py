@@ -1,4 +1,4 @@
-# ND-SCALPING V6 - config.py
+# ND-SCALPING V7 - config.py
 # Constantes, estado partilhado e ajustes. Nao faz rede, nao mexe em ordens.
 import math
 import os
@@ -31,6 +31,7 @@ state = {
         "mode": "PAPEL",
         "symbol": SYMBOL,
         "initial_paper_balance": 1000.0,
+        "gap": 0.0,         # intervalo entre fecho de uma ativa e ativacao da seguinte (0 = automatico = 40% do passo)
     },
     "realized_profit": 0.0,
     "live_profit": 0.0,
@@ -39,6 +40,7 @@ state = {
     "orders": [],
     "price_history": [],
     "next_id": 0,
+    "last_close": {"LONG": None, "SHORT": None},   # preco do ultimo fecho por lado (intervalo de reentrada)
 }
 state_lock = threading.Lock()
 
@@ -76,10 +78,20 @@ def normalize_settings(raw):
     s["qty"] = max(clean_float(raw.get("qty"), s["qty"]), 0.0)
     s["target_profit"] = max(clean_float(raw.get("target_profit"), s["target_profit"]), 0.0)
     s["leverage"] = max(int(clean_float(raw.get("leverage"), s["leverage"])), 1)
+    s["gap"] = max(clean_float(raw.get("gap"), s["gap"]), 0.0)   # 0 = automatico
     modo = str(raw.get("mode", s["mode"])).upper()
     s["mode"] = modo if modo in ("PAPEL", "REAL", "TESTE") else "PAPEL"
     s["symbol"] = SYMBOL
     return s
+
+
+def gap_atual():
+    # Intervalo de reentrada: manual (USDT) ou automatico = 40% do passo.
+    # Ex.: passo 50 -> gap auto 20 (dentro da faixa 15-25).
+    g = state["settings"]["gap"]
+    if g > 0:
+        return round_price(g)
+    return round_price(state["settings"]["step"] * 0.4)
 
 
 def chaves():
