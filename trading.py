@@ -1,26 +1,23 @@
-# ND-SCALPING V6 - trading.py
+# ND-SCALPING V7 - trading.py
 # Regra Geral. So 3 coisas mexem nas ordens: nascer_atras, mover_oposta, ativar_fechar.
 # Ordem de cada volta: 1) ler preco, 2) fechar, 3) ativar, 4) nascer, 5) mover.
 # GRID FLUTUANTE POR TROCA DE LUGAR (nao ha mais "seguir o preco"):
 #   - Quando uma ativa fecha (alvo ou trava), nasce 1 nova no FIM DA FILA do mesmo lado,
 #     a passo exato atras da ultima.
 #   - O lugar onde ela ativou ficou livre: a pendente MAIS DISTANTE do lado oposto passa a ocupa-lo.
-#     Ex.: LONG 60550 fecha -> nasce LONG no fim da fila e a ultima SHORT pendente vai para 60550.
 #   - Ativa que nao fecha fica parada a sangrar, sozinha: nao move, nao fecha no negativo,
-#     nao arrasta a grid. As pendentes continuam a nascer/ocupar lugares livres a volta do preco.
-#   - Podem coexistir varias ativas do mesmo lado (PENDING + ACTIVE = Qtd por lado): a pendente
-#     oposta, que ficou a espera da reversao, ativa quando o preco a atravessa e lucra.
+#     nao arrasta a grid.
+# INTERVALO DE REENTRADA (gap): depois de fechar, o lado so volta a ativar quando o preco se
+#   afasta mais "gap" do preco de fecho. Evita ativar 2 ou 3 em simultaneo na mesma direcao
+#   e protege de um recuo imediato deixar outra ativa pendurada.
 # PASSO: todas as ordens ficam numa grelha exata (multiplos do passo a partir da primeira).
 # ATIVAR: LONG ativa com preco >= inicio. SHORT ativa com preco <= inicio.
 # FECHAR: ao passar o alvo (entrada +/- passo) fecha com lucro; antes do alvo fecha pela trava
 #   (arma com lucro >= 0, guarda o melhor preco, recuou 1 tick fecha a mercado). So fecha com lucro.
 # LUCRO: vivo = passos a favor - taxa de fecho. Abertura ja foi paga: sai do saldo, nao do lucro.
-#   obtido = soma das operacoes fechadas (passos - taxa de fecho). Fixo: so muda quando uma ordem fecha.
-#   O historico soma exatamente o obtido. total = obtido + vivo.
-#   Saldo PAPEL = 1000 + total - taxas de abertura pagas.
 import time
 
-from config import (TICK, effective_mode, mode_warning, round_price, state, state_lock)
+from config import (TICK, effective_mode, gap_atual, mode_warning, round_price, state, state_lock)
 from exchange_management import (abrir_posicao, current_fees, fechar_posicao, get_balance, get_price,
                                  obter_posicoes, preparar_conta, refrescar_taxas, saldo_real)
 
@@ -50,13 +47,11 @@ def calc_vivo(preco):
 
 
 def lucro_total():
-    # Lucro total = lucro obtido + lucro vivo. So isto.
     return round(state["realized_profit"] + state["live_profit"], 6)
 
 
 def saldo_papel():
     # A taxa de abertura e paga no inicio, como a Bybit: sai do saldo, nao do lucro.
-    # Saldo PAPEL = saldo inicial + lucro total - taxas de abertura pagas.
     return round(state["settings"]["initial_paper_balance"] + lucro_total() - state["taxas_abertura_pagas"], 6)
 
 
@@ -78,7 +73,6 @@ def existe_oposto(lado, preco):
 
 
 def afasta(lado, preco):
-    # Se o proprio lado ou o oposto ja esta la, afasta 1 passo. Nunca mesmo preco, nunca cruza.
     passo = state["settings"]["step"]
     novo = round_price(preco)
     for _ in range(20):
@@ -99,8 +93,6 @@ def nova_pendente(lado, preco):
 
 
 def nascer_atras(lado, ref=None):
-    # Nasce 1 no fim da fila, a passo exato atras da ultima do mesmo lado. So 1.
-    # So se total (PENDING + ACTIVE) < Qtd por lado. A ativa a sangrar tambem conta como fila.
     s = state["settings"]
     passo = s["step"]
     rows = [o for o in state["orders"] if o["side"] == lado]
@@ -109,14 +101,13 @@ def nascer_atras(lado, ref=None):
     if rows:
         ultimo = max(preco_da(o) for o in rows) if lado == "LONG" else min(preco_da(o) for o in rows)
     elif ref is not None:
-        ultimo = ref  # lado ficou vazio (Qtd por lado = 1): continua a partir de onde a ordem fechada ativou
+        ultimo = ref
     else:
         preco = state["price"]
         if preco is None:
             return
         ultimo = preco - passo / 2 if lado == "LONG" else preco + passo / 2
     novo = ultimo + passo if lado == "LONG" else ultimo - passo
-    # LONG so acima do preco, SHORT so abaixo (so mexe quando a fila ficou toda para tras do preco).
     preco = state["price"]
     if preco is not None:
         for _ in range(1000):
@@ -127,8 +118,6 @@ def nascer_atras(lado, ref=None):
 
 
 def mover_oposta(lado_fechado, slot):
-    # O lugar onde a ordem fechada ativou ficou livre: a pendente MAIS DISTANTE do lado oposto ocupa-o.
-    # Ativas nunca se movem. LONG so fica acima do preco, SHORT so abaixo.
     oposto = "SHORT" if lado_fechado == "LONG" else "LONG"
     preco = state["price"]
     pend = [o for o in state["orders"] if o["side"] == oposto and o["status"] == "PENDING"]
@@ -146,8 +135,19 @@ def mover_oposta(lado_fechado, slot):
 
 # ---------------------------------------------------------------- fechar e ativar
 
+def reentrada_liberada(lado, preco):
+    # Intervalo de reentrada: so ativa se o preco ja se afastou >= gap do ultimo fecho do lado.
+    # Se nunca fechou (inicio do ciclo), liberta.
+    lc = state["last_close"][lado]
+    if lc is None:
+        return True
+    gap = gap_atual()
+    if lado == "LONG":
+        return preco >= lc + gap
+    return preco <= lc - gap
+
+
 def fechar_ativa(o, preco, motivo):
-    # Ao fechar paga taxa, fecha com lucro. Ponto. A taxa de fecho ja esta dentro de net_profit().
     lucro = net_profit(o["entry"], preco, o["side"], o["qty"])
     taxa_fecho = taxa_fechamento(preco, o["qty"])
     passo = state["settings"]["step"]
@@ -157,6 +157,7 @@ def fechar_ativa(o, preco, motivo):
     trava = o.get("trailing_price")
     state["orders"] = [x for x in state["orders"] if x["id"] != o["id"]]
     state["realized_profit"] = round(state["realized_profit"] + lucro, 6)
+    state["last_close"][lado] = round_price(preco)     # marca o fecho para o intervalo de reentrada
     state["history"].insert(0, {
         "id": o["id"], "side": lado, "entry": slot, "exit": round_price(preco),
         "qty": o["qty"], "profit": round(lucro, 6), "taxa_abertura": round(o.get("taxa_abertura", 0.0), 6),
@@ -164,8 +165,8 @@ def fechar_ativa(o, preco, motivo):
         "closed_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
     })
     state["message"] = lado + " fechada a mercado: " + motivo
-    nascer_atras(lado, slot)      # 4) nasce no fim da fila
-    mover_oposta(lado, slot)      # 5) a oposta mais distante ocupa o lugar livre
+    nascer_atras(lado, slot)
+    mover_oposta(lado, slot)
 
 
 def ativar_fechar(preco):
@@ -193,7 +194,6 @@ def ativar_fechar(preco):
                 o["trailing_price"] = trava
             passou_alvo = preco >= alvo if lado == "LONG" else preco <= alvo
             bateu_trava = trava is not None and (preco <= trava if lado == "LONG" else preco >= trava)
-            # Passou o alvo: fecha e paga a taxa. Ponto. A trava so fecha com lucro (nunca no negativo).
             if not passou_alvo and not (bateu_trava and lucro > 0):
                 continue
             if effective_mode() == "REAL" and not fechar_posicao(lado, o["qty"]):
@@ -203,7 +203,7 @@ def ativar_fechar(preco):
             break
         if mudou:
             continue
-        # 2) ATIVAR por atravessamento. A mais perto de cada lado; a oposta ativa na reversao.
+        # 2) ATIVAR por atravessamento, com intervalo de reentrada (gap).
         if not state["closing_only"]:
             for lado in ("LONG", "SHORT"):
                 pend = [x for x in state["orders"] if x["side"] == lado and x["status"] == "PENDING"]
@@ -214,16 +214,19 @@ def ativar_fechar(preco):
                 atravessou = preco >= perto["price"] if lado == "LONG" else preco <= perto["price"]
                 if not atravessou:
                     continue
+                if not reentrada_liberada(lado, preco):
+                    # Fechou ha pouco: o preco ainda nao se afastou o suficiente.
+                    # A pendente fica a espera; se o preco recuar, nao fica ativa pendurada.
+                    continue
                 if effective_mode() == "REAL" and not abrir_posicao(lado, perto["qty"], preco):
                     continue
                 perto["status"] = "ACTIVE"
                 perto["entry"] = perto["price"]
                 perto["best_price"] = perto["price"]
                 maker, taker = current_fees()
-                taxa = taker if effective_mode() == "REAL" else maker   # REAL entra a cruzar o preco
+                taxa = taker if effective_mode() == "REAL" else maker
                 perto["taxa_abertura"] = abs(perto["entry"]) * perto["qty"] * taxa
                 perto["taxa_abertura_paga"] = True
-                # A taxa de abertura e paga no inicio (sai do saldo). O lucro obtido so muda quando uma ordem fecha.
                 state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + perto["taxa_abertura"], 6)
                 mudou = True
                 break
@@ -234,7 +237,6 @@ def ativar_fechar(preco):
 # ---------------------------------------------------------------- motor
 
 def teto():
-    # Nunca mais que Qtd por lado, contando PENDING + ACTIVE.
     n = state["settings"]["orders_per_side"]
     for lado in ("LONG", "SHORT"):
         while len([x for x in state["orders"] if x["side"] == lado]) > n:
@@ -246,7 +248,6 @@ def teto():
 
 
 def engine_tick(preco=None):
-    # 1) Ler preco UMA vez (fora do lock, a rede nao bloqueia o dashboard). Mesmo parado. Nunca 0.
     if preco is None:
         preco = get_price()
     if preco is None:
@@ -259,7 +260,6 @@ def engine_tick(preco=None):
         state["live_profit"] = calc_vivo(preco)
         if not state["running"]:
             return
-        # 2) Fechar, 3) ativar, 4) nascer e 5) mover (dentro de fechar_ativa, a cada fecho).
         ativar_fechar(preco)
         teto()
         state["live_profit"] = calc_vivo(preco)
@@ -283,7 +283,6 @@ def engine_loop():
 
 
 def conferir_posicoes():
-    # REAL: compara as posicoes da Bybit com as ativas do robo. So avisa, nao corrige.
     pos = obter_posicoes()
     if pos is None:
         return
@@ -300,7 +299,6 @@ def conferir_posicoes():
 
 
 def conta_loop():
-    # Segundo plano (a cada 5s, so em REAL): saldo real, taxas reais, posicoes. A rede nunca bloqueia o motor.
     n = 0
     while True:
         try:
@@ -319,14 +317,13 @@ def conta_loop():
 # ---------------------------------------------------------------- iniciar / parar
 
 def construir_grid(preco):
-    # Grid a volta do preco. LONG e SHORT a 1 passo exato entre si, preco no meio.
-    # Tudo derivado de 'topo' por multiplos exatos do passo: nunca 1.30, nunca 49.20.
     s = state["settings"]
     passo = s["step"]
     topo = round_price(preco + passo / 2)
     state["entry_price"] = preco
     state["price"] = preco
     state["orders"] = []
+    state["last_close"] = {"LONG": None, "SHORT": None}   # ciclo novo: sem intervalo de reentrada
     for i in range(s["orders_per_side"]):
         nova_pendente("LONG", topo + passo * i)
         nova_pendente("SHORT", topo - passo * (i + 1))
@@ -343,7 +340,6 @@ def construir_grid(preco):
 
 
 def iniciar_robo():
-    # Devolve (ok, mensagem, codigo http).
     with state_lock:
         if state["running"]:
             return True, "Ja esta a operar.", 200
@@ -382,7 +378,7 @@ def public_state():
     maker, taker = current_fees()
     total = lucro_total()
     real_mode = effective_mode() == "REAL"
-    saldo = saldo_real() if real_mode else saldo_papel()      # REAL sem leitura: None (nunca valor de papel)
+    saldo = saldo_real() if real_mode else saldo_papel()
     erros = " | ".join(x for x in (state["conta_error"], state["ordem_error"], state["pos_aviso"]) if x) if real_mode else ""
     return {
         "running": state["running"], "closing_only": state["closing_only"],
@@ -394,6 +390,7 @@ def public_state():
         "maker_fee": maker, "taker_fee": taker, "balance": saldo,
         "realized_profit": state["realized_profit"], "live_profit": state["live_profit"],
         "taxas_abertura_pagas": state["taxas_abertura_pagas"], "total_profit": total,
+        "gap": gap_atual(), "last_close": state["last_close"],
         "orders": state["orders"], "open": [o for o in state["orders"] if o["status"] == "ACTIVE"],
         "history": state["history"], "price_history": state["price_history"],
     }
