@@ -1,7 +1,15 @@
-# ND-SCALPING V8 - trading.py
+# ND-SCALPING V8.1 - trading.py
 # Regra Geral. So 3 coisas mexem nas ordens: ativar_fechar, flutuar_grid, construir_grid.
 # Ordem de cada volta: 1) ler preco, 2) fechar (alvo/trava/stop), 3) ativar atravessadas,
 # 4) flutuar a grid, 5) teto e metas.
+#
+# GRID DE ROMPIMENTO (LONG so acima do preco, SHORT so abaixo):
+#   - LONG pendente ativa quando o preco SOBE ate ao nivel (preco >= nivel).
+#   - SHORT pendente ativa quando o preco DESCE ate ao nivel (preco <= nivel).
+#   - Quem ativa primeiro e SEMPRE a pendente MAIS PROXIMA do preco:
+#       LONG  -> a de menor preco   |   SHORT -> a de maior preco.
+#     (V8 testava a mais distante: o preco nunca a alcancava, a grid recentrava-se antes
+#      e nenhuma ordem ativava. Corrigido na V8.1.)
 #
 # COMO GANHA EM ALTA, BAIXA E NEUTRO (grid hedge simetrico):
 #   - LATERAL/NEUTRO: o preco oscila e fecha LONGs e SHORTs em cadeia; a trava sai no lucro
@@ -12,12 +20,13 @@
 #     em N passos de tendencia o lado vencedor lucra ~N voltas e o perdedor perde 1 stop.
 #   - A grid FLUTUA: se o preco escapa da grelha (mais de 1 passo sem nenhuma pendente
 #     colada), as pendentes recentralizam-se ao redor do preco. Ativas nunca sao arrastadas.
+#     A ativacao corre ANTES de a grid flutuar, por isso o nivel mais proximo e ativado
+#     no instante em que o preco o toca.
 #
 # TRAVAS RIGIDAS:
 #   - Stop de sangramento: nenhuma ativa fica pendurada mais de stop_steps passos no negativo.
 #   - Anti-rajada: entre duas entradas do mesmo lado ha minimo "gap" (50% do passo) OU 90 s
-#     de espera. Timeout garante que um lado nunca fica congelado (era o bug que deixava
-#     ordens para tras).
+#     de espera. Timeout garante que um lado nunca fica congelado.
 #   - So fecha no lucro (alvo/trava). O stop e a unica saida no negativo e tem teto fixo.
 import time
 
@@ -141,11 +150,12 @@ def mover_oposta(lado_fechado, slot):
 def reentrada_liberada(lado, preco):
     # Anti-rajada: a ultima ativacao deste lado tem de estar a >= gap de distancia
     # OU 90 s ter passado. O timeout e a trava rigida: nenhum lado fica morto.
+    # round(..., 1): evita que 24.999999 (ruido de decimais) bloqueie uma distancia de 25.
     rec = state["last_open"].get(lado)
     if rec is None:
         return True
     ultimo_preco, ts = rec
-    if abs(preco - ultimo_preco) >= gap_atual():
+    if round(abs(preco - ultimo_preco), 1) >= gap_atual():
         return True
     return (time.time() - ts) > REENTRADA_TIMEOUT_S
 
@@ -175,80 +185,89 @@ def fechar_ativa(o, preco, motivo):
     mover_oposta(lado, slot)
 
 
+def _fechar_alguma(preco, passo, stop_dano):
+    # Devolve True se fechou alguma ativa (alvo, trava ou stop).
+    for o in list(state["orders"]):
+        if o["status"] != "ACTIVE" or o.get("entry") is None:
+            continue
+        lado = o["side"]
+        gross = lucro_passos(o["entry"], preco, lado, o["qty"])
+        lucro = gross - taxa_fechamento(preco, o["qty"])
+        alvo = round_price(o["entry"] + passo) if lado == "LONG" else round_price(o["entry"] - passo)
+        o["target_price"] = alvo
+        passou_alvo = preco >= alvo if lado == "LONG" else preco <= alvo
+        if lucro >= 0:
+            o["trailing_armed"] = True
+            if o.get("best_price") is None:
+                o["best_price"] = preco
+            elif lado == "LONG":
+                o["best_price"] = max(o["best_price"], preco)
+            else:
+                o["best_price"] = min(o["best_price"], preco)
+        trava = None
+        if o["trailing_armed"] and o.get("best_price") is not None:
+            trava = round_price(o["best_price"] - TICK) if lado == "LONG" else round_price(o["best_price"] + TICK)
+            o["trailing_price"] = trava
+        bateu_trava = trava is not None and lucro > 0 and (preco <= trava if lado == "LONG" else preco >= trava)
+        bateu_stop = gross <= -(stop_dano * o["qty"])   # stop_dano esta em USDT de preco; gross em USDT de lucro
+        if not passou_alvo and not bateu_trava and not bateu_stop:
+            continue
+        motivo = "Alvo" if passou_alvo else ("Trava" if bateu_trava else "Stop")
+        if effective_mode() == "REAL" and not fechar_posicao(lado, o["qty"]):
+            continue
+        fechar_ativa(o, preco, motivo)
+        return True
+    return False
+
+
+def proxima_a_ativar(lado, preco):
+    # A pendente atravessada pelo preco que ativa PRIMEIRO = a mais PROXIMA do preco.
+    #   LONG  (acima do preco): ativa com preco >= nivel -> a de MENOR nivel.
+    #   SHORT (abaixo do preco): ativa com preco <= nivel -> a de MAIOR nivel.
+    if lado == "LONG":
+        cruzadas = [x for x in state["orders"]
+                    if x["side"] == "LONG" and x["status"] == "PENDING" and preco >= x["price"]]
+        return min(cruzadas, key=lambda x: x["price"]) if cruzadas else None
+    cruzadas = [x for x in state["orders"]
+                if x["side"] == "SHORT" and x["status"] == "PENDING" and preco <= x["price"]]
+    return max(cruzadas, key=lambda x: x["price"]) if cruzadas else None
+
+
+def _ativar_alguma(preco):
+    # Devolve True se ativou alguma pendente atravessada pelo preco.
+    for lado in ("LONG", "SHORT"):
+        cand = proxima_a_ativar(lado, preco)
+        if cand is None:
+            continue
+        if not reentrada_liberada(lado, cand["price"]):
+            continue
+        if effective_mode() == "REAL" and not abrir_posicao(lado, cand["qty"], preco):
+            continue
+        cand["status"] = "ACTIVE"
+        cand["entry"] = cand["price"]
+        cand["best_price"] = cand["price"]
+        maker, taker = current_fees()
+        taxa = taker if effective_mode() == "REAL" else maker
+        cand["taxa_abertura"] = abs(cand["entry"]) * cand["qty"] * taxa
+        cand["taxa_abertura_paga"] = True
+        state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + cand["taxa_abertura"], 6)
+        state["last_open"][lado] = (cand["price"], time.time())
+        return True
+    return False
+
+
 def ativar_fechar(preco):
     # Primeiro fecha (alvo/trava/stop), depois ativa as atravessadas, na mesma volta.
     # Repete ate estabilizar: uma fechada liberta slot, uma ativada pode fechar logo a seguir.
     s = state["settings"]
     passo = s["step"]
-    stop_dano = stop_distancia()          # perda bruta maxima por ativa
+    stop_dano = stop_distancia()          # distancia maxima (USDT de preco) por ativa: passos x passo
     for _ in range(300):
-        mudou = False
-        # 1) FECHAR: alvo (1 passo), trava (recuou 1 tick estando no lucro) ou stop.
-        for o in list(state["orders"]):
-            if o["status"] != "ACTIVE" or o.get("entry") is None:
-                continue
-            lado = o["side"]
-            gross = lucro_passos(o["entry"], preco, lado, o["qty"])
-            lucro = gross - taxa_fechamento(preco, o["qty"])
-            alvo = round_price(o["entry"] + passo) if lado == "LONG" else round_price(o["entry"] - passo)
-            o["target_price"] = alvo
-            passou_alvo = preco >= alvo if lado == "LONG" else preco <= alvo
-            if lucro >= 0:
-                o["trailing_armed"] = True
-                if o.get("best_price") is None:
-                    o["best_price"] = preco
-                elif lado == "LONG":
-                    o["best_price"] = max(o["best_price"], preco)
-                else:
-                    o["best_price"] = min(o["best_price"], preco)
-            trava = None
-            if o["trailing_armed"] and o.get("best_price") is not None:
-                trava = round_price(o["best_price"] - TICK) if lado == "LONG" else round_price(o["best_price"] + TICK)
-                o["trailing_price"] = trava
-            bateu_trava = trava is not None and (preco <= trava if lado == "LONG" else preco >= trava) and lucro > 0
-            bateu_stop = gross <= -stop_dano
-            if not passou_alvo and not bateu_trava and not bateu_stop:
-                continue
-            motivo = "Alvo" if passou_alvo else ("Trava" if bateu_trava else "Stop")
-            if effective_mode() == "REAL" and not fechar_posicao(lado, o["qty"]):
-                continue
-            fechar_ativa(o, preco, motivo)
-            mudou = True
-            break
-        if mudou:
+        if _fechar_alguma(preco, passo, stop_dano):
             continue
-        # 2) ATIVAR: a pendente mais proxima do preco, se o preco ja a atravessou.
-        if not state["closing_only"]:
-            candidata = None
-            for lado in ("LONG", "SHORT"):
-                pends = [x for x in state["orders"] if x["side"] == lado and x["status"] == "PENDING"]
-                if not pends:
-                    continue
-                if lado == "LONG":
-                    perto = max(pends, key=lambda x: x["price"])   # mais alta das que estao abaixo
-                    if preco >= perto["price"]:
-                        candidata = perto
-                else:
-                    perto = min(pends, key=lambda x: x["price"])   # mais baixa das que estao acima
-                    if preco <= perto["price"]:
-                        candidata = perto
-                if candidata is not None:
-                    break
-            if candidata is not None:
-                lado = candidata["side"]
-                if reentrada_liberada(lado, candidata["price"]):
-                    if effective_mode() != "REAL" or abrir_posicao(lado, candidata["qty"], preco):
-                        candidata["status"] = "ACTIVE"
-                        candidata["entry"] = candidata["price"]
-                        candidata["best_price"] = candidata["price"]
-                        maker, taker = current_fees()
-                        taxa = taker if effective_mode() == "REAL" else maker
-                        candidata["taxa_abertura"] = abs(candidata["entry"]) * candidata["qty"] * taxa
-                        candidata["taxa_abertura_paga"] = True
-                        state["taxas_abertura_pagas"] = round(state["taxas_abertura_pagas"] + candidata["taxa_abertura"], 6)
-                        state["last_open"][lado] = (candidata["price"], time.time())
-                        mudou = True
-        if not mudou:
+        if state["closing_only"]:
+            return
+        if not _ativar_alguma(preco):
             return
 
 
@@ -445,7 +464,9 @@ def public_state():
     real_mode = effective_mode() == "REAL"
     saldo = saldo_real() if real_mode else saldo_papel()
     erros = " | ".join(x for x in (state["conta_error"], state["ordem_error"], state["pos_aviso"]) if x) if real_mode else ""
-    volta_liq = s["step"] * s["qty"] - (s["step"] * s["qty"] * (maker + taker))
+    # taxas incidem sobre o valor da ordem (preco x qty), nao sobre o lucro da volta
+    ref = state["price"] or state["entry_price"] or 0.0
+    volta_liq = s["step"] * s["qty"] - ref * s["qty"] * (maker + taker)
     return {
         "running": state["running"], "closing_only": state["closing_only"],
         "price": state["price"], "preco_atual": state["price"], "entry_price": state["entry_price"],
