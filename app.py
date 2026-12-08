@@ -1,4 +1,4 @@
-# ND-SCALPING V8 - app.py
+# ND-SCALPING V8.1 - app.py
 # Flask + dashboard. Start command no Render: python app.py
 # Ficheiros: app.py (rotas + pagina), trading.py (regras do grid), exchange_management.py (Bybit),
 #            config.py (estado e ajustes), requirements.txt
@@ -67,7 +67,7 @@ PAGE = r"""
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ND-SCALPING V8</title>
+<title>ND-SCALPING V8.1</title>
 <style>
   :root {
     --bg:#0b0d10; --panel:#10131a; --panel2:#0e1116; --line:#1d232e;
@@ -170,7 +170,7 @@ PAGE = r"""
 </head>
 <body>
 <header>
-  <div class="brand">ND-<span>SCALPING</span> <small>V8</small></div>
+  <div class="brand">ND-<span>SCALPING</span> <small>V8.1</small></div>
   <div class="pills">
     <span class="pill estado off" id="pillEstado">PARADO</span>
     <span class="pill">Modo <b id="pillMode">PAPEL</b></span>
