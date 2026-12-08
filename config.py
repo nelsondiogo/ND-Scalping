@@ -1,4 +1,4 @@
-# ND-SCALPING V8 - config.py
+# ND-SCALPING V8.1 - config.py
 # Constantes, estado partilhado e ajustes. Nao faz rede, nao mexe em ordens.
 import math
 import os
