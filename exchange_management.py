@@ -1,4 +1,4 @@
-# ND-SCALPING V7 - exchange_management.py
+# ND-SCALPING V8 - exchange_management.py
 # Tudo o que fala com a Bybit: preco, taxas, saldo, posicoes, abrir e fechar, diagnostico.
 # Preco: API publica REST primeiro (sem chaves, sem ccxt), ccxt depois, ultimo valido se falharem.
 # Conta (REAL): nada falha em silencio. Todos os erros vao para state e aparecem no dashboard.
@@ -43,11 +43,12 @@ def dica(msg):
         return " -> Bloqueio de regiao/IP: no Render usa a regiao Frankfurt (EU)."
     if "timed out" in m or "timeout" in m or "connection" in m:
         return " -> Sem resposta da Bybit (rede). Tenta outra vez."
+    if "min notional" in m or "minimal" in m or "10001" in m:
+        return " -> Ordem abaixo do minimo da Bybit (BTCUSDT: qty >= max(0.001 BTC, 100 USDT de nocional)). Sobe o Qty nos Ajustes."
     return ""
 
 
 def _ja_estava(e):
-    # Bybit devolve erro quando o modo/alavancagem ja tem o valor pedido. Nesse caso esta tudo bem.
     m = str(e).lower()
     return "110025" in m or "110043" in m or "not modified" in m
 
@@ -76,7 +77,7 @@ def get_exchange():
 
 def fetch_bybit_rest():
     try:
-        req = urllib.request.Request(BYBIT_REST_URL, headers={"User-Agent": "ND-SCALPING-V6"})
+        req = urllib.request.Request(BYBIT_REST_URL, headers={"User-Agent": "ND-SCALPING-V8"})
         with urllib.request.urlopen(req, timeout=5) as r:
             data = json.loads(r.read().decode("utf-8"))
         rows = (data.get("result") or {}).get("list") or []
@@ -104,7 +105,6 @@ def fetch_bybit_ccxt():
 
 
 def get_price():
-    # UMA leitura por volta. Nunca devolve 0: se falhar tudo, fica o ultimo preco valido.
     v = fetch_bybit_rest()
     if v:
         state["price_source"] = "Bybit REST"
@@ -122,7 +122,6 @@ def get_price():
 # ---------------------------------------------------------------- taxas e saldo (cache, sem rede)
 
 def current_fees():
-    # PAPEL/TESTE: taxas padrao da Bybit. REAL: taxas reais, lidas em segundo plano (refrescar_taxas).
     if effective_mode() != "REAL":
         return FEE_MAKER, FEE_TAKER
     return _FEES["maker"], _FEES["taker"]
@@ -149,7 +148,6 @@ def refrescar_taxas():
 
 
 def _extrair_usdt(b):
-    # 1) ccxt ja parseado: {"USDT": {"total": x, "free": y}}
     u = b.get("USDT") or {}
     for k in ("total", "free"):
         if u.get(k) is not None:
@@ -157,8 +155,6 @@ def _extrair_usdt(b):
     t = (b.get("total") or {}).get("USDT")
     if t is not None:
         return float(t)
-    # 2) resposta bruta v5 (UNIFIED/CONTRACT): info.list[].coin[] com walletBalance / equity / availableToWithdraw.
-    #    E o que acontecia antes: em conta UNIFIED o ccxt nao preenchia "USDT" e devolvia None.
     try:
         for acc in (b.get("info") or {}).get("list") or []:
             for coin in acc.get("coin") or []:
@@ -173,8 +169,6 @@ def _extrair_usdt(b):
 
 
 def get_balance():
-    # Saldo USDT da carteira (API privada). Conta unificada (UNIFIED) ou classica (CONTRACT).
-    # Devolve None se falhar, e o motivo fica em state["conta_error"] (visivel no dashboard).
     ex = get_exchange()
     if ex is None:
         _BALANCE["value"] = None
@@ -196,7 +190,6 @@ def get_balance():
 
 
 def obter_posicoes():
-    # {"LONG": x, "SHORT": y} em BTC, ou None se falhar.
     ex = get_exchange()
     if ex is None:
         return None
@@ -251,8 +244,7 @@ def _idx(lado):
 
 
 def abrir_posicao(lado, qty, preco):
-    # So as ativas entram na Bybit. Entra a limite IOC, 0,1% a cruzar o preco (executa logo, com teto de
-    # derrapagem). True so se a Bybit aceitou o pedido; senao o motivo fica em state["ordem_error"].
+    # Entra a limite IOC, 0,1% a cruzar o preco (executa logo, com teto de derrapagem).
     ex = get_exchange()
     if ex is None:
         state["ordem_error"] = "Abrir " + lado + ": sem ligacao (" + (state["conta_error"] or "ccxt") + ")"
